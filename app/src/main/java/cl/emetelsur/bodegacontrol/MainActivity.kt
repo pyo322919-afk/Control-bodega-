@@ -8,6 +8,15 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.CancellationSignal
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.print.PageRange
+import android.print.PrintAttributes
+import android.print.PrintDocumentAdapter
+import android.print.PrintDocumentInfo
+import android.print.PrintManager
 import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import android.os.Bundle
@@ -16,6 +25,23 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -37,6 +63,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -68,6 +96,10 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -85,9 +117,52 @@ data class MaterialItem(
 }
 
 /** [logo] es el nombre del archivo guardado en filesDir (null = sin logo). */
-data class Company(val name: String, val logo: String? = null)
+data class Company(val name: String, val logo: String? = null, val color: Int = 0)
 
-private val DEFAULT_COMPANIES = listOf(Company("VTR"), Company("Claro"), Company("Movistar"))
+/** Colores disponibles para distinguir cada compañía. */
+/** Valor especial: la compañía se ve con degradado de varios colores (VTR). */
+private val MULTICOLOR: Int = 0xFF7B1FA2.toInt()
+private val MULTI_BRUSH = Brush.horizontalGradient(
+    listOf(Color(0xFF00ACC1), Color(0xFF7B1FA2), Color(0xFFE5171E))
+)
+
+private val COMPANY_PALETTE: List<Int> = listOf(
+    0xFFF9A825, 0xFFE5171E, 0xFF0A6CFF, 0xFF2E7D32,
+    0xFF6A1B9A, 0xFFEF6C00, 0xFF00838F, 0xFFC2185B
+).map { it.toInt() } + MULTICOLOR
+
+private fun nextFreeColor(used: List<Company>): Int {
+    val simple = COMPANY_PALETTE.filter { it != MULTICOLOR }
+    return simple.firstOrNull { p -> used.none { it.color == p } } ?: simple[used.size % simple.size]
+}
+
+/** Esquema de color de la pantalla según la compañía seleccionada. */
+private fun companyScheme(base: ColorScheme, argb: Int): ColorScheme {
+    val c = Color(argb)
+    val on = if (c.luminance() > 0.45f) Color.Black else Color.White
+    return base.copy(
+        primary = c,
+        onPrimary = on,
+        primaryContainer = lerp(c, Color.White, 0.78f),
+        onPrimaryContainer = Color.Black,
+        secondaryContainer = lerp(c, Color.White, 0.70f),
+        onSecondaryContainer = Color.Black,
+        surfaceTint = c
+    )
+}
+
+/** Logos incluidos en la app (res/drawable-nodpi). El prefijo "res:" los distingue de los elegidos por el usuario. */
+private val BUNDLED_LOGOS = mapOf(
+    "vtr" to "res:logo_vtr",
+    "claro" to "res:logo_claro",
+    "movistar" to "res:logo_movistar"
+)
+
+private val DEFAULT_COMPANIES = listOf(
+    Company("VTR", BUNDLED_LOGOS["vtr"], MULTICOLOR),
+    Company("Claro", BUNDLED_LOGOS["claro"], COMPANY_PALETTE[1]),
+    Company("Movistar", BUNDLED_LOGOS["movistar"], COMPANY_PALETTE[2])
+)
 
 // ---------------------------------------------------------------- persistencia
 
@@ -133,7 +208,11 @@ private fun loadCompanies(prefs: SharedPreferences, items: List<MaterialItem>): 
         (0 until arr.length()).mapNotNull { i ->
             runCatching {
                 val o = arr.getJSONObject(i)
-                Company(o.getString("name"), o.optString("logo", "").takeIf { it.isNotEmpty() })
+                Company(
+                    o.getString("name"),
+                    o.optString("logo", "").takeIf { it.isNotEmpty() },
+                    o.optInt("color", 0)
+                )
             }.getOrNull()
         }
     }?.takeIf { it.isNotEmpty() } ?: DEFAULT_COMPANIES
@@ -141,21 +220,35 @@ private fun loadCompanies(prefs: SharedPreferences, items: List<MaterialItem>): 
     val extra = items.map { it.company }.distinct()
         .filter { n -> base.none { it.name == n } }
         .map { Company(it) }
-    return base + extra
+    // Las que no tienen color guardado (versiones anteriores) reciben uno distinto.
+    val colored = (base + extra).fold(emptyList<Company>()) { acc, c ->
+        val withLogo = c.copy(logo = c.logo ?: BUNDLED_LOGOS[c.name.trim().lowercase()])
+        acc + if (withLogo.color == 0) withLogo.copy(color = nextFreeColor(acc)) else withLogo
+    }
+    return colored
 }
 
 private fun saveCompanies(prefs: SharedPreferences, list: List<Company>) {
     val array = JSONArray()
-    list.forEach { c -> array.put(JSONObject().put("name", c.name).put("logo", c.logo ?: "")) }
+    list.forEach { c -> array.put(JSONObject().put("name", c.name).put("logo", c.logo ?: "").put("color", c.color)) }
     prefs.edit().putString("companies", array.toString()).apply()
 }
 
 // ---------------------------------------------------------------- logos
 
-private fun loadLogo(ctx: Context, file: String?): Bitmap? =
-    file?.let { runCatching { BitmapFactory.decodeFile(File(ctx.filesDir, it).path) }.getOrNull() }
+private fun loadLogo(ctx: Context, file: String?): Bitmap? = file?.let {
+    runCatching {
+        if (it.startsWith("res:")) {
+            val id = ctx.resources.getIdentifier(it.removePrefix("res:"), "drawable", ctx.packageName)
+            if (id != 0) BitmapFactory.decodeResource(ctx.resources, id) else null
+        } else {
+            BitmapFactory.decodeFile(File(ctx.filesDir, it).path)
+        }
+    }.getOrNull()
+}
 
 private fun deleteLogo(ctx: Context, file: String) {
+    if (file.startsWith("res:")) return // los logos incluidos en la app no se borran
     runCatching { File(ctx.filesDir, file).delete() }
 }
 
@@ -178,8 +271,9 @@ private fun importLogo(ctx: Context, uri: Uri): String? = try {
     null
 }
 
+/** Logo de la compañía; si no tiene, una insignia con su inicial y su color. */
 @Composable
-private fun CompanyLogo(file: String?, size: Dp) {
+private fun CompanyLogo(file: String?, size: Dp, name: String = "", color: Int = 0) {
     val ctx = LocalContext.current
     val bmp = remember(file) { loadLogo(ctx, file) }
     if (bmp != null) {
@@ -189,6 +283,18 @@ private fun CompanyLogo(file: String?, size: Dp) {
             modifier = Modifier.size(size),
             contentScale = ContentScale.Fit
         )
+    } else if (name.isNotEmpty()) {
+        val c = Color(color)
+        Box(
+            modifier = Modifier.size(size).clip(CircleShape).background(c),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                name.first().uppercase(),
+                color = if (c.luminance() > 0.45f) Color.Black else Color.White,
+                fontWeight = FontWeight.Bold
+            )
+        }
     } else {
         Spacer(Modifier.size(size))
     }
@@ -249,7 +355,7 @@ private fun parseQr(raw: String): QrData {
 
 private fun scanQr(ctx: Context, onResult: (String) -> Unit, onError: (String) -> Unit) {
     val options = GmsBarcodeScannerOptions.Builder()
-        .setBarcodeFormats(Barcode.FORMAT_QR_CODE, Barcode.FORMAT_CODE_128, Barcode.FORMAT_CODE_39, Barcode.FORMAT_EAN_13)
+        .setBarcodeFormats(Barcode.FORMAT_ALL_FORMATS)
         .build()
     GmsBarcodeScanning.getClient(ctx, options).startScan()
         .addOnSuccessListener { b -> b.rawValue?.let(onResult) ?: onError("No se pudo leer el código.") }
@@ -259,6 +365,92 @@ private fun scanQr(ctx: Context, onResult: (String) -> Unit, onError: (String) -
                 onError("No se pudo abrir el escáner. Verifica que Google Play Services esté actualizado.")
             }
         }
+}
+
+// ---------------------------------------------------------------- catálogo de nombres
+
+/** Códigos ya vistos -> nombre, para completar la descripción al escanear. */
+private fun catalogName(prefs: SharedPreferences, code: String): String? =
+    runCatching { JSONObject(prefs.getString("catalog", "{}")).optString(code.trim().uppercase(), "") }
+        .getOrNull()?.takeIf { it.isNotEmpty() }
+
+private fun rememberName(prefs: SharedPreferences, code: String, name: String) {
+    if (code.isBlank() || name.isBlank()) return
+    val o = runCatching { JSONObject(prefs.getString("catalog", "{}")) }.getOrNull() ?: JSONObject()
+    prefs.edit().putString("catalog", o.put(code.trim().uppercase(), name.trim()).toString()).apply()
+}
+
+private fun knownName(prefs: SharedPreferences, stock: List<MaterialItem>, code: String): String? =
+    stock.firstOrNull { it.code.equals(code.trim(), ignoreCase = true) }?.name
+        ?: catalogName(prefs, code)
+
+private fun looksLikeBarcode(code: String) = Regex("^\\d{8,14}$").matches(code.trim())
+
+/**
+ * Busca el nombre del producto en una base pública (UPCitemdb, versión gratuita) para códigos de barras.
+ * Si no hay internet o no lo conocen, devuelve null. [onResult] se llama en el hilo principal.
+ */
+private fun lookupBarcodeOnline(code: String, onResult: (String?) -> Unit) {
+    val main = Handler(Looper.getMainLooper())
+    Thread {
+        val name = runCatching {
+            val conn = URL("https://api.upcitemdb.com/prod/trial/lookup?upc=${code.trim()}")
+                .openConnection() as HttpURLConnection
+            conn.connectTimeout = 6000
+            conn.readTimeout = 6000
+            try {
+                if (conn.responseCode != 200) null
+                else {
+                    val items = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("items")
+                    items?.optJSONObject(0)?.optString("title", "")?.trim()?.takeIf { it.isNotEmpty() }
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
+        main.post { onResult(name) }
+    }.start()
+}
+
+// ---------------------------------------------------------------- impresión
+
+private class PdfPrintAdapter(private val file: File, private val jobName: String) : PrintDocumentAdapter() {
+    override fun onLayout(
+        old: PrintAttributes?, new: PrintAttributes?, cancel: CancellationSignal?,
+        callback: LayoutResultCallback, extras: Bundle?
+    ) {
+        if (cancel?.isCanceled == true) {
+            callback.onLayoutCancelled()
+            return
+        }
+        callback.onLayoutFinished(
+            PrintDocumentInfo.Builder(jobName)
+                .setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
+                .setPageCount(PrintDocumentInfo.PAGE_COUNT_UNKNOWN)
+                .build(),
+            true
+        )
+    }
+
+    override fun onWrite(
+        pages: Array<out PageRange>?, dest: ParcelFileDescriptor, cancel: CancellationSignal?,
+        callback: WriteResultCallback
+    ) {
+        try {
+            FileInputStream(file).use { input ->
+                FileOutputStream(dest.fileDescriptor).use { out -> input.copyTo(out) }
+            }
+            callback.onWriteFinished(arrayOf(PageRange.ALL_PAGES))
+        } catch (e: Exception) {
+            callback.onWriteFailed(e.message)
+        }
+    }
+}
+
+/** Abre el diálogo de impresión de Android (impresoras, "Guardar como PDF", etc.). */
+private fun printFile(ctx: Context, file: File, jobName: String) {
+    val pm = ctx.getSystemService(Context.PRINT_SERVICE) as PrintManager
+    pm.print(jobName, PdfPrintAdapter(file, jobName), PrintAttributes.Builder().build())
 }
 
 // ---------------------------------------------------------------- exportación
@@ -388,18 +580,26 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences("stock", MODE_PRIVATE)
+        val auth = getSharedPreferences("auth", MODE_PRIVATE)
         setContent {
             MaterialTheme {
-                BodegaScreen(prefs)
+                // La sesión dura mientras la app esté abierta; al cerrar sesión vuelve al login.
+                var loggedIn by rememberSaveable { mutableStateOf(false) }
+                if (loggedIn) {
+                    BodegaScreen(prefs, auth, onLogout = { loggedIn = false })
+                } else {
+                    LoginScreen(auth, onSuccess = { loggedIn = true })
+                }
             }
         }
     }
 }
 
 /** Borrador de la compañía que se está creando o editando. */
-private class CompanyDraft(val original: Company?, name: String, logo: String?) {
+private class CompanyDraft(val original: Company?, name: String, logo: String?, color: Int) {
     var name by mutableStateOf(name)
     var logo by mutableStateOf(logo)
+    var color by mutableStateOf(color)
 }
 
 @Composable
@@ -563,7 +763,7 @@ private fun EditItemDialog(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun BodegaScreen(prefs: SharedPreferences) {
+private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLogout: () -> Unit) {
     val ctx = LocalContext.current
 
     var stock by remember { mutableStateOf(loadItems(prefs)) }
@@ -583,6 +783,9 @@ private fun BodegaScreen(prefs: SharedPreferences) {
     var showCompanies by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf<CompanyDraft?>(null) }
     var draftError by remember { mutableStateOf<String?>(null) }
+    var showMenu by remember { mutableStateOf(false) }
+    var info by remember { mutableStateOf<String?>(null) }
+    var showChangePass by remember { mutableStateOf(false) }
 
     // Si la compañía seleccionada ya no existe (eliminada o renombrada), vuelve a la primera.
     LaunchedEffect(companies) {
@@ -646,7 +849,7 @@ private fun BodegaScreen(prefs: SharedPreferences) {
             draftError = msg
             return
         }
-        val saved = Company(n, d.logo)
+        val saved = Company(n, d.logo, d.color)
         if (orig == null) {
             persistCompanies(companies + saved)
             company = n
@@ -683,12 +886,34 @@ private fun BodegaScreen(prefs: SharedPreferences) {
 
     fun scanForm() = scanQr(ctx, onResult = { raw ->
         val d = parseQr(raw)
+        if (d.code != code) name = ""
         code = d.code
         d.name?.let { name = it }
         d.qty?.let { qty = it.toString() }
         d.serials?.let { serial = it }
         d.minQty?.let { minQ = if (it > 0) it.toString() else "" }
         error = null
+        info = null
+        if (d.name == null) {
+            val known = knownName(prefs, stock, d.code)
+            if (known != null) {
+                name = known
+                info = "Nombre encontrado: $known"
+            } else if (looksLikeBarcode(d.code)) {
+                val scanned = d.code
+                info = "Buscando el nombre del producto…"
+                lookupBarcodeOnline(scanned) { found ->
+                    if (code == scanned) {
+                        if (found != null) {
+                            if (name.isBlank()) name = found
+                            info = "Nombre encontrado: $found"
+                        } else {
+                            info = "No se encontró el nombre. Escríbelo una vez y la app lo recordará."
+                        }
+                    }
+                }
+            }
+        }
     }, onError = { error = it })
 
     fun scanSerial() = scanQr(ctx, onResult = { raw ->
@@ -698,6 +923,7 @@ private fun BodegaScreen(prefs: SharedPreferences) {
     }, onError = { error = it })
 
     fun tryAdd() {
+        if (name.isBlank()) knownName(prefs, stock, code)?.let { name = it }
         val quantity = qty.toIntOrNull()
         val minV = if (minQ.isBlank()) 0 else (minQ.toIntOrNull() ?: -1)
         val newSerials = parseSerials(serial)
@@ -712,6 +938,7 @@ private fun BodegaScreen(prefs: SharedPreferences) {
         }
         error = msg
         if (msg == null && quantity != null) {
+            rememberName(prefs, code, name)
             persist(
                 addItem(
                     stock,
@@ -722,7 +949,95 @@ private fun BodegaScreen(prefs: SharedPreferences) {
         }
     }
 
-    Scaffold(topBar = { TopAppBar(title = { Text("BODEGA CONTROL · EMETELSUR") }) }) { pad ->
+    fun exportCsv() {
+        val f = File(exportDir(ctx), "inventario_${cName}_${stamp("yyyyMMdd_HHmm")}.csv")
+        // BOM UTF-8 para que Excel muestre bien tildes y ñ.
+        f.writeText("\uFEFF" + buildCsv(current), Charsets.UTF_8)
+        shareFile(ctx, f, "text/csv", "Inventario $cName", "Exportar / enviar inventario")
+    }
+
+    fun makePdf(dir: File): File {
+        val f = File(dir, "inventario_${cName}_${stamp("yyyyMMdd_HHmm")}.pdf")
+        writePdf(f, "INVENTARIO $cName", reportLines(cName, current), loadLogo(ctx, currentCompany.logo))
+        return f
+    }
+
+    fun sharePdf() = shareFile(ctx, makePdf(exportDir(ctx)), "application/pdf", "Inventario $cName", "Compartir PDF")
+
+    fun printInventory() {
+        // Carpeta aparte: exportDir borra su contenido y el trabajo de impresión lee el archivo después.
+        val dir = File(ctx.cacheDir, "print").apply { mkdirs(); listFiles()?.forEach { it.delete() } }
+        printFile(ctx, makePdf(dir), "Inventario $cName")
+    }
+
+    // Cada compañía se ve con su propio color y su propio menú.
+    MaterialTheme(colorScheme = companyScheme(MaterialTheme.colorScheme, currentCompany.color)) {
+
+    if (showChangePass) ChangePasswordDialog(auth) { showChangePass = false }
+
+    Scaffold(topBar = {
+        TopAppBar(
+            title = {
+                Text("Bodega Chillán · $cName", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            },
+            modifier = if (currentCompany.color == MULTICOLOR) Modifier.background(MULTI_BRUSH) else Modifier,
+            colors = TopAppBarDefaults.topAppBarColors(
+                containerColor = if (currentCompany.color == MULTICOLOR) Color.Transparent
+                else MaterialTheme.colorScheme.primary,
+                titleContentColor = MaterialTheme.colorScheme.onPrimary,
+                actionIconContentColor = MaterialTheme.colorScheme.onPrimary
+            ),
+            actions = {
+                TextButton(
+                    onClick = { showMenu = true },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onPrimary)
+                ) { Text("⋮") }
+                DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                    DropdownMenuItem(
+                        enabled = false,
+                        text = { Text("Menú $cName", fontWeight = FontWeight.Bold) },
+                        onClick = {}
+                    )
+                    DropdownMenuItem(
+                        enabled = current.isNotEmpty(),
+                        text = { Text("Imprimir inventario") },
+                        onClick = { showMenu = false; printInventory() }
+                    )
+                    DropdownMenuItem(
+                        enabled = current.isNotEmpty(),
+                        text = { Text("Compartir informe PDF") },
+                        onClick = { showMenu = false; sharePdf() }
+                    )
+                    DropdownMenuItem(
+                        enabled = current.isNotEmpty(),
+                        text = { Text("Exportar CSV") },
+                        onClick = { showMenu = false; exportCsv() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Editar $cName (logo y color)") },
+                        onClick = {
+                            showMenu = false
+                            draftError = null
+                            draft = CompanyDraft(currentCompany, currentCompany.name, currentCompany.logo, currentCompany.color)
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Gestionar compañías") },
+                        onClick = { showMenu = false; showCompanies = true }
+                    )
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text("Cambiar clave") },
+                        onClick = { showMenu = false; showChangePass = true }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Cerrar sesión") },
+                        onClick = { showMenu = false; onLogout() }
+                    )
+                }
+            }
+        )
+    }) { pad ->
         // Una sola lista desplazable: el formulario no deja la lista de stock sin espacio
         // en pantallas chicas ni queda tapado por el teclado.
         LazyColumn(
@@ -730,6 +1045,17 @@ private fun BodegaScreen(prefs: SharedPreferences) {
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+                ) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text("Bienvenido(a) Bodega Chillán", style = MaterialTheme.typography.titleMedium)
+                        Text("Sesión: ${AdminAuth.userName(auth)}", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -747,27 +1073,29 @@ private fun BodegaScreen(prefs: SharedPreferences) {
                             selected = c.name == cName,
                             onClick = { company = c.name },
                             label = { Text(c.name) },
-                            leadingIcon = if (c.logo != null) {
-                                { CompanyLogo(c.logo, 20.dp) }
-                            } else null
+                            leadingIcon = { CompanyLogo(c.logo, 22.dp, c.name, c.color) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Color(c.color),
+                                selectedLabelColor =
+                                    if (Color(c.color).luminance() > 0.45f) Color.Black else Color.White
+                            )
                         )
                     }
                 }
             }
-            if (currentCompany.logo != null) {
-                item {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CompanyLogo(currentCompany.logo, 48.dp)
-                        Spacer(Modifier.width(12.dp))
-                        Text(cName, style = MaterialTheme.typography.titleLarge)
-                    }
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CompanyLogo(currentCompany.logo, 48.dp, cName, currentCompany.color)
+                    Spacer(Modifier.width(12.dp))
+                    Text(cName, style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.primary)
                 }
             }
             item {
                 Button(onClick = { scanForm() }, modifier = Modifier.fillMaxWidth()) {
-                    Text("Ingresar con QR")
+                    Text("Escanear código de barras / QR")
                 }
             }
+            info?.let { msg -> item { Text(msg, style = MaterialTheme.typography.bodySmall) } }
             item {
                 OutlinedTextField(
                     value = code, onValueChange = { code = it },
@@ -821,27 +1149,22 @@ private fun BodegaScreen(prefs: SharedPreferences) {
                 }
             }
             item {
+                Button(
+                    enabled = current.isNotEmpty(),
+                    onClick = { printInventory() },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Imprimir inventario de $cName") }
+            }
+            item {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         enabled = current.isNotEmpty(),
-                        onClick = {
-                            val f = File(exportDir(ctx), "inventario_${cName}_${stamp("yyyyMMdd_HHmm")}.csv")
-                            // BOM UTF-8 para que Excel muestre bien tildes y ñ.
-                            f.writeText("\uFEFF" + buildCsv(current), Charsets.UTF_8)
-                            shareFile(ctx, f, "text/csv", "Inventario $cName", "Exportar / enviar inventario")
-                        },
+                        onClick = { exportCsv() },
                         modifier = Modifier.weight(1f)
                     ) { Text("Exportar CSV") }
                     OutlinedButton(
                         enabled = current.isNotEmpty(),
-                        onClick = {
-                            val f = File(exportDir(ctx), "inventario_${cName}_${stamp("yyyyMMdd_HHmm")}.pdf")
-                            writePdf(
-                                f, "INVENTARIO $cName", reportLines(cName, current),
-                                loadLogo(ctx, currentCompany.logo)
-                            )
-                            shareFile(ctx, f, "application/pdf", "Inventario $cName", "Compartir / imprimir PDF")
-                        },
+                        onClick = { sharePdf() },
                         modifier = Modifier.weight(1f)
                     ) { Text("Informe PDF") }
                 }
@@ -960,12 +1283,12 @@ private fun BodegaScreen(prefs: SharedPreferences) {
                 ) {
                     companies.forEach { c ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            CompanyLogo(c.logo, 36.dp)
+                            CompanyLogo(c.logo, 36.dp, c.name, c.color)
                             Spacer(Modifier.width(10.dp))
                             Text(c.name, modifier = Modifier.weight(1f))
                             TextButton(onClick = {
                                 draftError = null
-                                draft = CompanyDraft(c, c.name, c.logo)
+                                draft = CompanyDraft(c, c.name, c.logo, c.color)
                             }) { Text("Editar") }
                         }
                     }
@@ -974,7 +1297,7 @@ private fun BodegaScreen(prefs: SharedPreferences) {
             confirmButton = {
                 TextButton(onClick = {
                     draftError = null
-                    draft = CompanyDraft(null, "", null)
+                    draft = CompanyDraft(null, "", null, nextFreeColor(companies))
                 }) { Text("Nueva compañía") }
             },
             dismissButton = { TextButton(onClick = { showCompanies = false }) { Text("Cerrar") } }
@@ -995,7 +1318,7 @@ private fun BodegaScreen(prefs: SharedPreferences) {
                         label = { Text("Nombre") },
                         singleLine = true, modifier = Modifier.fillMaxWidth()
                     )
-                    CompanyLogo(d.logo, 72.dp)
+                    CompanyLogo(d.logo, 72.dp, d.name.ifBlank { "?" }, d.color)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = { logoPicker.launch("image/*") }) {
                             Text(if (d.logo == null) "Elegir logo" else "Cambiar logo")
@@ -1006,6 +1329,26 @@ private fun BodegaScreen(prefs: SharedPreferences) {
                                 if (prev != null && prev != d.original?.logo) deleteLogo(ctx, prev)
                                 d.logo = null
                             }) { Text("Quitar") }
+                        }
+                    }
+                    Text("Color de la compañía", style = MaterialTheme.typography.labelLarge)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(COMPANY_PALETTE) { col ->
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .then(
+                                        if (col == MULTICOLOR) Modifier.background(MULTI_BRUSH)
+                                        else Modifier.background(Color(col))
+                                    )
+                                    .border(
+                                        if (d.color == col) 3.dp else 0.dp,
+                                        MaterialTheme.colorScheme.onSurface,
+                                        CircleShape
+                                    )
+                                    .clickable { d.color = col }
+                            )
                         }
                     }
                     draftError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -1020,4 +1363,6 @@ private fun BodegaScreen(prefs: SharedPreferences) {
             dismissButton = { TextButton(onClick = { closeDraft(d) }) { Text("Cancelar") } }
         )
     }
+
+    } // MaterialTheme de la compañía
 }

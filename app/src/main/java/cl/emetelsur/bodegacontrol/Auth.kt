@@ -14,8 +14,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -66,6 +68,16 @@ object AdminAuth {
 
     fun userName(p: SharedPreferences): String = p.getString("user", "") ?: ""
 
+    /** "Recordar usuario": guarda (o borra) el nombre para precargarlo en el login. */
+    fun rememberedUser(p: SharedPreferences): String? =
+        if (p.getBoolean("remember", false)) p.getString("remembered_user", null) else null
+
+    fun setRemember(p: SharedPreferences, remember: Boolean, user: String) {
+        val e = p.edit().putBoolean("remember", remember)
+        if (remember) e.putString("remembered_user", user.trim()) else e.remove("remembered_user")
+        e.apply()
+    }
+
     private fun passwordMatches(p: SharedPreferences, pass: String): Boolean {
         val salt = p.getString("salt", null)?.let { Base64.decode(it, Base64.NO_WRAP) } ?: return false
         val saved = p.getString("hash", null)?.let { Base64.decode(it, Base64.NO_WRAP) } ?: return false
@@ -114,7 +126,9 @@ fun LoginScreen(auth: SharedPreferences, onSuccess: () -> Unit) {
         if (!AdminAuth.isConfigured(auth)) AdminAuth.setup(auth, DEFAULT_USER, DEFAULT_PASS)
         true
     }
-    var user by rememberSaveable { mutableStateOf("") }
+    val savedUser = remember { AdminAuth.rememberedUser(auth) }
+    var user by rememberSaveable { mutableStateOf(savedUser ?: "") }
+    var rememberUser by rememberSaveable { mutableStateOf(savedUser != null) }
     var pass by rememberSaveable { mutableStateOf("") }
     var error by rememberSaveable { mutableStateOf<String?>(null) }
     var attempts by rememberSaveable { mutableStateOf(0) }
@@ -128,6 +142,7 @@ fun LoginScreen(auth: SharedPreferences, onSuccess: () -> Unit) {
             return
         }
         if (AdminAuth.verify(auth, user, pass)) {
+            AdminAuth.setRemember(auth, rememberUser, user)
             onSuccess()
         } else {
             attempts++
@@ -177,6 +192,13 @@ fun LoginScreen(auth: SharedPreferences, onSuccess: () -> Unit) {
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
             modifier = Modifier.fillMaxWidth()
         )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Checkbox(checked = rememberUser, onCheckedChange = { rememberUser = it })
+            Text("Recordar usuario")
+        }
         error?.let {
             Spacer(Modifier.height(8.dp))
             Text(it, color = MaterialTheme.colorScheme.error)

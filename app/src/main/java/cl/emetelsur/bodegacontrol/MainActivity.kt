@@ -19,6 +19,7 @@ import android.print.PrintDocumentInfo
 import android.print.PrintManager
 import android.graphics.pdf.PdfDocument
 import android.net.Uri
+import android.widget.Toast
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -30,6 +31,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -114,7 +116,9 @@ data class MaterialItem(
     val name: String,
     val qty: Int,
     val serials: String = "",
-    val minQty: Int = 0
+    val minQty: Int = 0,
+    val location: String = "",
+    val photo: String? = null
 ) {
     /** Stock mínimo configurado y cantidad igual o menor a ese mínimo. */
     val isLow: Boolean get() = minQty > 0 && qty <= minQty
@@ -186,7 +190,9 @@ private fun loadItems(prefs: SharedPreferences): List<MaterialItem> {
                 o.getString("name"),
                 o.getInt("qty"),
                 o.optString("serials", ""),
-                o.optInt("min", 0)
+                o.optInt("min", 0),
+                o.optString("loc", ""),
+                o.optString("photo", "").takeIf { it.isNotEmpty() }
             )
         }.getOrNull()
     }
@@ -203,6 +209,8 @@ private fun saveItems(prefs: SharedPreferences, list: List<MaterialItem>) {
                 .put("qty", m.qty)
                 .put("serials", m.serials)
                 .put("min", m.minQty)
+                .put("loc", m.location)
+                .put("photo", m.photo ?: "")
         )
     }
     prefs.edit().putString("items", array.toString()).apply()
@@ -330,7 +338,9 @@ private fun addItem(stock: List<MaterialItem>, new: MaterialItem): List<Material
     val merged = old.copy(
         qty = old.qty + new.qty,
         serials = (parseSerials(old.serials) + parseSerials(new.serials)).joinToString(", "),
-        minQty = if (new.minQty > 0) new.minQty else old.minQty
+        minQty = if (new.minQty > 0) new.minQty else old.minQty,
+        location = if (new.location.isNotBlank()) new.location else old.location,
+        photo = new.photo ?: old.photo
     )
     return stock.toMutableList().also { it[idx] = merged }
 }
@@ -476,9 +486,9 @@ internal fun csvEscape(s: String): String {
 }
 
 private fun buildCsv(list: List<MaterialItem>): String = buildString {
-    append("Compañía;Código;Material;Cantidad;Mínimo;Números de serie\n")
+    append("Compañía;Código;Material;Cantidad;Mínimo;Ubicación;Números de serie\n")
     list.forEach {
-        append(listOf(it.company, it.code, it.name, it.qty.toString(), it.minQty.toString(), it.serials)
+        append(listOf(it.company, it.code, it.name, it.qty.toString(), it.minQty.toString(), it.location, it.serials)
             .joinToString(";") { f -> csvEscape(f) })
         append("\n")
     }
@@ -498,6 +508,7 @@ private fun reportLines(company: String, list: List<MaterialItem>): List<String>
         if (it.minQty > 0) l += "  (mín. ${it.minQty})"
         if (it.isLow) l += "  [STOCK BAJO]"
         lines += l
+        if (it.location.isNotBlank()) lines += "      Ubicación: ${it.location}"
         if (it.serials.isNotBlank()) lines += "      Series: ${it.serials}"
     }
     return lines
@@ -693,10 +704,28 @@ private fun EditItemDialog(
     var qty by remember { mutableStateOf(item.qty.toString()) }
     var min by remember { mutableStateOf(if (item.minQty > 0) item.minQty.toString() else "") }
     var serials by remember { mutableStateOf(item.serials) }
+    var location by remember { mutableStateOf(item.location) }
+    var photo by remember { mutableStateOf(item.photo) }
     var error by remember { mutableStateOf<String?>(null) }
+    val ctx = LocalContext.current
+    val photoBmp = remember(photo) { loadLogo(ctx, photo) }
+    val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            val f = importPhoto(ctx, uri)
+            if (f != null) {
+                // Si ya había una foto nueva sin guardar, se descarta; la original se borra al guardar.
+                if (photo != null && photo != item.photo) deletePhotoFile(ctx, photo)
+                photo = f
+            } else error = "No se pudo leer la imagen."
+        }
+    }
+    val close = {
+        if (photo != null && photo != item.photo) deletePhotoFile(ctx, photo)
+        onDismiss()
+    }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = close,
         title = { Text("Editar material · ${item.company}") },
         text = {
             Column(
@@ -728,10 +757,33 @@ private fun EditItemDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
+                    value = location, onValueChange = { location = it },
+                    label = { Text("Ubicación (ej. Estante A-3)") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
                     value = serials, onValueChange = { serials = it },
                     label = { Text("Números de serie (separados por coma)") },
                     modifier = Modifier.fillMaxWidth()
                 )
+                photoBmp?.let {
+                    Image(
+                        bitmap = it.asImageBitmap(), contentDescription = name,
+                        modifier = Modifier.size(120.dp).clip(RoundedCornerShape(8.dp)),
+                        contentScale = ContentScale.Crop
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { pickPhoto.launch("image/*") }) {
+                        Text(if (photo == null) "Agregar foto" else "Cambiar foto")
+                    }
+                    if (photo != null) {
+                        TextButton(onClick = {
+                            if (photo != item.photo) deletePhotoFile(ctx, photo)
+                            photo = null
+                        }) { Text("Quitar foto") }
+                    }
+                }
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         },
@@ -755,16 +807,18 @@ private fun EditItemDialog(
                 if (msg != null) {
                     error = msg
                 } else {
+                    if (item.photo != null && item.photo != photo) deletePhotoFile(ctx, item.photo)
                     onSave(
                         item.copy(
                             code = code.trim(), name = name.trim(), qty = q,
-                            minQty = m, serials = newSerials.joinToString(", ")
+                            minQty = m, serials = newSerials.joinToString(", "),
+                            location = location.trim(), photo = photo
                         )
                     )
                 }
             }) { Text("Guardar") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } }
+        dismissButton = { TextButton(onClick = close) { Text("Cancelar") } }
     )
 }
 
@@ -781,6 +835,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     var qty by rememberSaveable { mutableStateOf("1") }
     var minQ by rememberSaveable { mutableStateOf("") }
     var serial by rememberSaveable { mutableStateOf("") }
+    var loc by rememberSaveable { mutableStateOf("") }
     var query by rememberSaveable { mutableStateOf("") }
     var error by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -794,12 +849,14 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     var info by remember { mutableStateOf<String?>(null) }
     var showChangePass by remember { mutableStateOf(false) }
 
-    // Pestañas: 0 Inventario, 1 Ingresos y rebajas, 2 Quiebre de stock, 3 Escáner.
+    // Pestañas: 0 Inventario, 1 Ingresos y rebajas, 2 Quiebre de stock, 3 Escáner, 4 Conteo físico.
     var tab by rememberSaveable { mutableStateOf(0) }
     var movements by remember { mutableStateOf(loadMovements(prefs)) }
     var scans by remember { mutableStateOf(loadScans(prefs)) }
     var minTarget by remember { mutableStateOf<MaterialItem?>(null) }
     var breakAlert by remember { mutableStateOf<MaterialItem?>(null) }
+    var counts by remember { mutableStateOf(loadCounts(prefs)) }
+    var pendingRestore by remember { mutableStateOf<Uri?>(null) }
 
     // Si la compañía seleccionada ya no existe (eliminada o renombrada), vuelve a la primera.
     LaunchedEffect(companies) {
@@ -813,7 +870,8 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     val shown = if (q.isEmpty()) current else current.filter {
         it.code.contains(q, ignoreCase = true) ||
                 it.name.contains(q, ignoreCase = true) ||
-                it.serials.contains(q, ignoreCase = true)
+                it.serials.contains(q, ignoreCase = true) ||
+                it.location.contains(q, ignoreCase = true)
     }
     val lowCount = current.count { it.needsAlert }
     val companyMovements = movements.filter { it.company == cName }
@@ -847,7 +905,16 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
 
     /** Avisa si el material acaba de entrar en quiebre. */
     fun checkBreak(old: MaterialItem, new: MaterialItem) {
-        if (!old.needsAlert && new.needsAlert) breakAlert = new
+        if (!old.needsAlert && new.needsAlert) {
+            breakAlert = new
+            Notifier.notifyBreak(ctx, new)
+        }
+    }
+
+    // Android 13+: pide permiso para las notificaciones de quiebre una sola vez al entrar.
+    val notifPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    LaunchedEffect(Unit) {
+        if (!Notifier.canNotify(ctx)) notifPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
     }
 
     fun addScan(raw: String) {
@@ -949,6 +1016,64 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
         }
     }
 
+    fun persistCounts(map: Map<String, String>) {
+        counts = map
+        saveCounts(prefs, map)
+    }
+
+    fun exportPhysical() {
+        val f = File(exportDir(ctx), "conteo_${cName}_${stamp("yyyyMMdd_HHmm")}.csv")
+        f.writeText("\uFEFF" + buildPhysicalCsv(current, counts), Charsets.UTF_8)
+        shareFile(ctx, f, "text/csv", "Inventario físico $cName", "Exportar conteo")
+    }
+
+    /** Deja el stock igual a lo contado y registra cada diferencia como movimiento. */
+    fun applyPhysical() {
+        var list = stock
+        var n = 0
+        current.forEach { m ->
+            val c = counts[physicalKey(m)]?.toIntOrNull() ?: return@forEach
+            if (c == m.qty) return@forEach
+            val upd = m.copy(qty = c)
+            list = list.map { if (it == m) upd else it }
+            logMove(upd, maxOf(c - m.qty, 0), maxOf(m.qty - c, 0), note = "Inventario físico")
+            checkBreak(m, upd)
+            n++
+        }
+        persist(list)
+        persistCounts(counts.filterKeys { !it.startsWith("$cName|") })
+        Toast.makeText(ctx, "Se ajustaron $n material(es).", Toast.LENGTH_LONG).show()
+    }
+
+    val saveBackup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) {
+            val ok = runCatching {
+                ctx.contentResolver.openOutputStream(uri)?.use { it.write(buildBackup(ctx, prefs).toByteArray(Charsets.UTF_8)) }
+            }.isSuccess
+            Toast.makeText(ctx, if (ok) "Respaldo guardado." else "No se pudo guardar el respaldo.", Toast.LENGTH_LONG).show()
+        }
+    }
+    val openBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) pendingRestore = uri
+    }
+
+    fun doRestore(uri: Uri) {
+        val text = runCatching {
+            ctx.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+        }.getOrNull()
+        if (text != null && restoreBackup(ctx, prefs, text)) {
+            stock = loadItems(prefs)
+            companies = loadCompanies(prefs, stock)
+            movements = loadMovements(prefs)
+            scans = loadScans(prefs)
+            counts = loadCounts(prefs)
+            company = companies.first().name
+            Toast.makeText(ctx, "Respaldo restaurado.", Toast.LENGTH_LONG).show()
+        } else {
+            Toast.makeText(ctx, "El archivo no es un respaldo de Bodega Control.", Toast.LENGTH_LONG).show()
+        }
+    }
+
     fun scanForm() = scanQr(ctx, onResult = { raw ->
         val d = parseQr(raw)
         if (d.code != code) name = ""
@@ -1006,12 +1131,15 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
             rememberName(prefs, code, name)
             val updatedStock = addItem(
                 stock,
-                MaterialItem(cName, code.trim(), name.trim(), quantity, newSerials.joinToString(", "), minV)
+                MaterialItem(
+                    cName, code.trim(), name.trim(), quantity, newSerials.joinToString(", "), minV,
+                    location = loc.trim()
+                )
             )
             persist(updatedStock)
             updatedStock.firstOrNull { it.company == cName && it.code.equals(code.trim(), ignoreCase = true) }
                 ?.let { logMove(it, quantity, 0, newSerials.joinToString(", ")) }
-            code = ""; name = ""; qty = "1"; minQ = ""; serial = ""
+            code = ""; name = ""; qty = "1"; minQ = ""; serial = ""; loc = ""
         }
     }
 
@@ -1105,6 +1233,15 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                     )
                     HorizontalDivider()
                     DropdownMenuItem(
+                        text = { Text("Guardar respaldo (archivo o nube)") },
+                        onClick = { showMenu = false; saveBackup.launch("respaldo_bodega_${stamp("yyyyMMdd_HHmm")}.json") }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Restaurar respaldo") },
+                        onClick = { showMenu = false; openBackup.launch(arrayOf("*/*")) }
+                    )
+                    HorizontalDivider()
+                    DropdownMenuItem(
                         text = { Text("Cambiar clave") },
                         onClick = { showMenu = false; showChangePass = true }
                     )
@@ -1135,6 +1272,10 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
             NavigationBarItem(
                 selected = tab == 3, onClick = { tab = 3 },
                 icon = { Text("📷") }, label = { Text("Escáner", maxLines = 1) }
+            )
+            NavigationBarItem(
+                selected = tab == 4, onClick = { tab = 4 },
+                icon = { Text("📋") }, label = { Text("Conteo", maxLines = 1) }
             )
         }
     }) { pad ->
@@ -1168,6 +1309,15 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                     2 -> BreakTab(
                         items = current,
                         onSetMin = { minTarget = it },
+                        modifier = Modifier.weight(1f)
+                    )
+                    4 -> PhysicalTab(
+                        materials = current,
+                        counts = counts,
+                        onCount = { m, v -> persistCounts(counts + (physicalKey(m) to v)) },
+                        onApply = { applyPhysical() },
+                        onClear = { persistCounts(counts.filterKeys { !it.startsWith("$cName|") }) },
+                        onExport = { exportPhysical() },
                         modifier = Modifier.weight(1f)
                     )
                     else -> ScannerTab(
@@ -1276,6 +1426,13 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
             }
             item {
                 OutlinedTextField(
+                    value = loc, onValueChange = { loc = it },
+                    label = { Text("Ubicación en bodega (opcional)") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                OutlinedTextField(
                     value = serial, onValueChange = { serial = it },
                     label = { Text("Números de serie (separados por coma)") },
                     modifier = Modifier.fillMaxWidth()
@@ -1357,7 +1514,16 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                     Column(Modifier.padding(start = 12.dp, top = 8.dp, bottom = 4.dp, end = 4.dp)) {
                         Text("${m.name}  ·  ${m.qty} unidades", style = MaterialTheme.typography.titleSmall)
                         Text("Código: ${m.code}")
+                        if (m.location.isNotBlank()) Text("Ubicación: ${m.location}")
                         if (m.minQty > 0) Text("Stock mínimo: ${m.minQty}")
+                        val photoBmp = remember(m.photo) { loadLogo(ctx, m.photo) }
+                        photoBmp?.let {
+                            Image(
+                                bitmap = it.asImageBitmap(), contentDescription = m.name,
+                                modifier = Modifier.padding(vertical = 4.dp).size(96.dp).clip(RoundedCornerShape(8.dp)),
+                                contentScale = ContentScale.Crop
+                            )
+                        }
                         if (m.isLow) {
                             Text(
                                 if (m.qty == 0) "SIN STOCK" else "STOCK BAJO",
@@ -1389,7 +1555,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
             title = { Text("Eliminar material") },
             text = { Text("¿Eliminar ${m.name} (${m.code}) del inventario de ${m.company}?") },
             confirmButton = {
-                TextButton(onClick = { persist(stock - m); toDelete = null }) { Text("Eliminar") }
+                TextButton(onClick = { persist(stock - m); deletePhotoFile(ctx, m.photo); toDelete = null }) { Text("Eliminar") }
             },
             dismissButton = { TextButton(onClick = { toDelete = null }) { Text("Cancelar") } }
         )
@@ -1436,6 +1602,16 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                 minTarget = null
             },
             onDismiss = { minTarget = null }
+        )
+    }
+
+    pendingRestore?.let { uri ->
+        AlertDialog(
+            onDismissRequest = { pendingRestore = null },
+            title = { Text("Restaurar respaldo") },
+            text = { Text("Se reemplazarán todos los datos actuales (inventario, compañías, movimientos y lecturas) por los del archivo. ¿Continuar?") },
+            confirmButton = { TextButton(onClick = { pendingRestore = null; doRestore(uri) }) { Text("Restaurar") } },
+            dismissButton = { TextButton(onClick = { pendingRestore = null }) { Text("Cancelar") } }
         )
     }
 

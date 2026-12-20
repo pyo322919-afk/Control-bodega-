@@ -184,7 +184,7 @@ private val DEFAULT_COMPANIES = listOf(
 
 // ---------------------------------------------------------------- persistencia
 
-private fun loadItems(prefs: SharedPreferences): List<MaterialItem> {
+internal fun loadItems(prefs: SharedPreferences): List<MaterialItem> {
     val array = runCatching { JSONArray(prefs.getString("items", "[]")) }.getOrNull()
         ?: return emptyList()
     // Un registro dañado ya no hace perder todo el inventario.
@@ -227,7 +227,7 @@ private fun saveItems(prefs: SharedPreferences, list: List<MaterialItem>) {
     prefs.edit().putString("items", array.toString()).apply()
 }
 
-private fun loadCompanies(prefs: SharedPreferences, items: List<MaterialItem>): List<Company> {
+internal fun loadCompanies(prefs: SharedPreferences, items: List<MaterialItem>): List<Company> {
     val raw = prefs.getString("companies", null)
     val array = raw?.let { runCatching { JSONArray(it) }.getOrNull() }
     val base = array?.let { arr ->
@@ -507,7 +507,7 @@ private fun buildCsv(list: List<MaterialItem>): String = buildString {
     }
 }
 
-private fun reportLines(company: String, list: List<MaterialItem>, filterNote: String = ""): List<String> {
+internal fun reportLines(company: String, list: List<MaterialItem>, filterNote: String = ""): List<String> {
     val low = list.count { it.isLow }
     val lines = mutableListOf(
         "Compañía: $company",
@@ -558,7 +558,7 @@ private fun wrapText(text: String, paint: Paint, maxW: Float): List<String> {
     return out
 }
 
-private fun writePdf(file: File, title: String, lines: List<String>, logo: Bitmap?) {
+internal fun writePdf(file: File, title: String, lines: List<String>, logo: Bitmap?) {
     val pageW = 595
     val pageH = 842
     val margin = 40
@@ -637,6 +637,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences("stock", MODE_PRIVATE)
         val auth = getSharedPreferences("auth", MODE_PRIVATE)
+        // Deja vigente el envío programado (también tras actualizar la app).
+        ReportSchedule.schedule(applicationContext)
         setContent {
             MaterialTheme {
                 // La sesión dura mientras la app esté abierta; al cerrar sesión vuelve al login.
@@ -889,6 +891,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     var showMenu by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf<String?>(null) }
     var showChangePass by remember { mutableStateOf(false) }
+    var showSchedule by remember { mutableStateOf(false) }
 
     // Pestañas: 0 Inventario, 1 Ingresos y rebajas, 2 Quiebre de stock, 3 Escáner, 4 Conteo físico.
     var tab by rememberSaveable { mutableStateOf(0) }
@@ -1088,6 +1091,21 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
         }
     }
 
+    fun makeLabels(dir: File, list: List<MaterialItem>, base: String): File {
+        val f = File(dir, "${base}_${stamp("yyyyMMdd_HHmm")}.pdf")
+        writeLabelsPdf(f, list)
+        return f
+    }
+
+    /** Etiquetas de lo que se ve en pantalla (respeta los filtros) o de un solo material. */
+    fun shareLabels(list: List<MaterialItem>, base: String) =
+        shareFile(ctx, makeLabels(exportDir(ctx), list, base), "application/pdf", "Etiquetas QR $cName", "Compartir etiquetas QR")
+
+    fun printLabels() {
+        val dir = File(ctx.cacheDir, "print").apply { mkdirs(); listFiles()?.forEach { it.delete() } }
+        printFile(ctx, makeLabels(dir, shown, "etiquetas_$cName"), "Etiquetas QR $cName")
+    }
+
     fun persistCounts(map: Map<String, String>) {
         counts = map
         saveCounts(prefs, map)
@@ -1252,6 +1270,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     MaterialTheme(colorScheme = companyScheme(MaterialTheme.colorScheme, currentCompany.color)) {
 
     if (showChangePass) ChangePasswordDialog(auth) { showChangePass = false }
+    if (showSchedule) ScheduleDialog { showSchedule = false }
 
     Scaffold(topBar = {
         TopAppBar(
@@ -1291,6 +1310,22 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                         text = { Text("Exportar CSV") },
                         onClick = { showMenu = false; exportCsv() }
                     )
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        enabled = shown.isNotEmpty(),
+                        text = { Text("Imprimir etiquetas QR") },
+                        onClick = { showMenu = false; printLabels() }
+                    )
+                    DropdownMenuItem(
+                        enabled = shown.isNotEmpty(),
+                        text = { Text("Compartir etiquetas QR (PDF)") },
+                        onClick = { showMenu = false; shareLabels(shown, "etiquetas_$cName") }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Envío programado del informe") },
+                        onClick = { showMenu = false; showSchedule = true }
+                    )
+                    HorizontalDivider()
                     DropdownMenuItem(
                         text = { Text("Editar $cName (logo y color)") },
                         onClick = {
@@ -1615,15 +1650,12 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                             TextButton(enabled = m.qty > 0, onClick = { toWithdraw = m }) { Text("Retirar") }
                             TextButton(onClick = { toEdit = m }) { Text("Editar") }
                             TextButton(onClick = { toDelete = m }) { Text("Eliminar") }
+                            TextButton(onClick = {
+                                shareLabels(listOf(m), "etiqueta_" + m.code.replace(Regex("[^A-Za-z0-9_-]"), "_"))
+                            }) { Text("QR") }
                         }
                     }
                 }
-            }
-            item {
-                Text(
-                    "Etiquetas QR y envío automático programado: siguientes módulos de desarrollo.",
-                    style = MaterialTheme.typography.bodySmall
-                )
             }
         }
     }

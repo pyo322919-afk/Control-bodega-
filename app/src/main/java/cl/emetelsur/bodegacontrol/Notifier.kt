@@ -15,22 +15,42 @@ import androidx.core.content.ContextCompat
 /** Notificaciones del sistema para avisos de quiebre de stock. */
 internal object Notifier {
     private const val CHANNEL = "quiebre"
+    private const val CHANNEL_REPORT = "informes"
 
     fun canNotify(ctx: Context): Boolean =
         Build.VERSION.SDK_INT < 33 ||
                 ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) ==
                 PackageManager.PERMISSION_GRANTED
 
-    private fun ensureChannel(ctx: Context) {
+    private fun ensureChannel(ctx: Context, id: String = CHANNEL, name: String = "Quiebre de stock",
+                              description: String = "Avisa cuando un material baja de su stock mínimo",
+                              importance: Int = NotificationManager.IMPORTANCE_HIGH) {
         if (Build.VERSION.SDK_INT >= 26) {
             val nm = ctx.getSystemService(NotificationManager::class.java)
-            if (nm.getNotificationChannel(CHANNEL) == null) {
+            if (nm.getNotificationChannel(id) == null) {
                 nm.createNotificationChannel(
-                    NotificationChannel(CHANNEL, "Quiebre de stock", NotificationManager.IMPORTANCE_HIGH)
-                        .apply { description = "Avisa cuando un material baja de su stock mínimo" }
+                    NotificationChannel(id, name, importance).apply { this.description = description }
                 )
             }
         }
+    }
+
+    /** Aviso del informe programado; al tocarlo se abre el menú para enviarlo. */
+    fun notifyReport(ctx: Context, text: String, open: PendingIntent) {
+        if (!canNotify(ctx)) return
+        ensureChannel(
+            ctx, CHANNEL_REPORT, "Informe programado",
+            "Avisa cuando el informe automático está listo para enviar", NotificationManager.IMPORTANCE_DEFAULT
+        )
+        val n = NotificationCompat.Builder(ctx, CHANNEL_REPORT)
+            .setSmallIcon(android.R.drawable.ic_dialog_email)
+            .setContentTitle("Informe de bodega listo")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setAutoCancel(true)
+            .setContentIntent(open)
+            .build()
+        runCatching { NotificationManagerCompat.from(ctx).notify(7001, n) }
     }
 
     fun notifyBreak(ctx: Context, item: MaterialItem) {

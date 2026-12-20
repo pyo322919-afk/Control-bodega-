@@ -41,23 +41,45 @@ import androidx.compose.ui.unit.dp
 @Composable
 internal fun MovementsTab(
     movements: List<Movement>,
-    onExport: () -> Unit,
+    stock: List<MaterialItem>,
+    allStock: List<MaterialItem>,
+    onExport: (List<Movement>) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var view by rememberSaveable { mutableStateOf(0) } // 0 movimientos, 1 trazabilidad por serie
+    var kind by rememberSaveable { mutableStateOf("Todos") }
+    var range by rememberTimeRange()
     var query by rememberSaveable { mutableStateOf("") }
+    var serialQuery by rememberSaveable { mutableStateOf("") }
     val q = query.trim()
     val ordered = movements.sortedByDescending { it.time }
-    val shown = if (q.isEmpty()) ordered else ordered.filter {
-        it.code.contains(q, ignoreCase = true) ||
-                it.name.contains(q, ignoreCase = true) ||
-                it.serials.contains(q, ignoreCase = true)
+    val shown = ordered.filter { m ->
+        (kind == "Todos" || m.kindLabel == kind) &&
+                range.contains(m.time) &&
+                (q.isEmpty() ||
+                        m.code.contains(q, ignoreCase = true) ||
+                        m.name.contains(q, ignoreCase = true) ||
+                        m.serials.contains(q, ignoreCase = true) ||
+                        m.person.contains(q, ignoreCase = true))
     }
+    val filtered = kind != "Todos" || range.isActive || q.isNotEmpty()
 
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        item {
+            OptionChips(
+                options = listOf(0 to "Movimientos", 1 to "Series (trazabilidad)"),
+                selected = view,
+                onSelect = { view = it }
+            )
+        }
+        if (view == 1) {
+            serialTraceItems(movements, stock, allStock, serialQuery) { serialQuery = it }
+            return@LazyColumn
+        }
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -66,30 +88,41 @@ internal fun MovementsTab(
                 Column(Modifier.padding(12.dp)) {
                     Text("Ingresos y rebajas", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "Total ingresado: ${movements.sumOf { it.entered }}  ·  " +
-                                "Total rebajado: ${movements.sumOf { it.withdrawn }}",
+                        "Total ingresado: ${shown.sumOf { it.entered }}  ·  " +
+                                "Total rebajado: ${shown.sumOf { it.withdrawn }}",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
-                        "Cada ingreso, retiro o ajuste de cantidad queda registrado aquí automáticamente.",
+                        if (filtered) "Mostrando ${shown.size} de ${movements.size} movimientos (filtrado)."
+                        else "Cada ingreso, retiro o ajuste de cantidad queda registrado aquí automáticamente.",
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
             }
         }
         item {
-            OutlinedButton(
-                enabled = movements.isNotEmpty(),
-                onClick = onExport,
-                modifier = Modifier.fillMaxWidth()
-            ) { Text("Exportar movimientos (CSV)") }
+            OptionChips(
+                options = listOf(
+                    "Todos" to "Todos", "Ingreso" to "Ingresos", "Retiro" to "Retiros", "Ajuste" to "Ajustes"
+                ),
+                selected = kind,
+                onSelect = { kind = it }
+            )
         }
+        item { TimeRangeFilter(range = range, onChange = { range = it }) }
         item {
             OutlinedTextField(
                 value = query, onValueChange = { query = it },
-                label = { Text("Buscar por código, nombre o serie") },
+                label = { Text("Buscar por código, nombre, serie o responsable") },
                 singleLine = true, modifier = Modifier.fillMaxWidth()
             )
+        }
+        item {
+            OutlinedButton(
+                enabled = shown.isNotEmpty(),
+                onClick = { onExport(shown) },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text(if (filtered) "Exportar lo filtrado (CSV)" else "Exportar movimientos (CSV)") }
         }
         if (movements.isEmpty()) {
             item { Text("Aún no hay movimientos. Agrega o retira stock en la pestaña Inventario.") }
@@ -99,10 +132,13 @@ internal fun MovementsTab(
         items(shown) { m ->
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(formatTime(m.time), style = MaterialTheme.typography.bodySmall)
+                    Text("${formatTime(m.time)}  ·  ${m.kindLabel}", style = MaterialTheme.typography.bodySmall)
                     Text(m.name, style = MaterialTheme.typography.titleSmall)
                     Text("Código: ${m.code}")
                     if (m.serials.isNotBlank()) Text("Serie(s): ${m.serials}")
+                    if (m.person.isNotBlank()) {
+                        Text((if (m.kindLabel == "Ingreso") "Recibido por: " else "Entregado a: ") + m.person)
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         Text("Ingresada: ${m.entered}")
                         Text("Rebajada: ${m.withdrawn}")
@@ -240,16 +276,17 @@ internal fun ScannerTab(
     onScanned: (String) -> Unit,
     onRename: (ScanRecord, String) -> Unit,
     onDelete: (ScanRecord) -> Unit,
-    onExport: () -> Unit,
+    onExport: (List<ScanRecord>) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val ctx = LocalContext.current
+    var range by rememberTimeRange()
     var continuous by rememberSaveable { mutableStateOf(true) }
     var manual by rememberSaveable { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf<ScanRecord?>(null) }
     var deleting by remember { mutableStateOf<ScanRecord?>(null) }
-    val ordered = scans.sortedByDescending { it.time }
+    val ordered = scans.sortedByDescending { it.time }.filter { range.contains(it.time) }
 
     fun startScan() {
         scanQr(ctx, onResult = { raw ->
@@ -308,18 +345,25 @@ internal fun ScannerTab(
             ) { Text("Guardar código") }
         }
         error?.let { msg -> item { Text(msg, color = MaterialTheme.colorScheme.error) } }
+        item { TimeRangeFilter(range = range, onChange = { range = it }) }
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Lecturas guardadas: ${scans.size}", style = MaterialTheme.typography.titleMedium)
-                TextButton(enabled = scans.isNotEmpty(), onClick = onExport) { Text("Exportar CSV") }
+                Text(
+                    if (range.isActive) "Lecturas: ${ordered.size} de ${scans.size}"
+                    else "Lecturas guardadas: ${scans.size}",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                TextButton(enabled = ordered.isNotEmpty(), onClick = { onExport(ordered) }) { Text("Exportar CSV") }
             }
         }
         if (scans.isEmpty()) {
             item { Text("Aún no hay lecturas. Cada código que escanees quedará guardado aquí con su nombre.") }
+        } else if (ordered.isEmpty()) {
+            item { Text("Sin lecturas en ese rango de fechas.") }
         }
         items(ordered, key = { it.id }) { s ->
             Card(modifier = Modifier.fillMaxWidth()) {

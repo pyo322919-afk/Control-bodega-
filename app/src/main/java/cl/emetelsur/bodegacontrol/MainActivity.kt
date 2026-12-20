@@ -114,7 +114,9 @@ data class MaterialItem(
     val name: String,
     val qty: Int,
     val serials: String = "",
-    val minQty: Int = 0
+    val minQty: Int = 0,
+    /** Fecha y hora de la última modificación (0 = sin registro, de versiones anteriores). */
+    val updated: Long = 0L
 ) {
     /** Stock mínimo configurado y cantidad igual o menor a ese mínimo. */
     val isLow: Boolean get() = minQty > 0 && qty <= minQty
@@ -186,7 +188,8 @@ private fun loadItems(prefs: SharedPreferences): List<MaterialItem> {
                 o.getString("name"),
                 o.getInt("qty"),
                 o.optString("serials", ""),
-                o.optInt("min", 0)
+                o.optInt("min", 0),
+                o.optLong("upd", 0L)
             )
         }.getOrNull()
     }
@@ -203,6 +206,7 @@ private fun saveItems(prefs: SharedPreferences, list: List<MaterialItem>) {
                 .put("qty", m.qty)
                 .put("serials", m.serials)
                 .put("min", m.minQty)
+                .put("upd", m.updated)
         )
     }
     prefs.edit().putString("items", array.toString()).apply()
@@ -330,7 +334,8 @@ private fun addItem(stock: List<MaterialItem>, new: MaterialItem): List<Material
     val merged = old.copy(
         qty = old.qty + new.qty,
         serials = (parseSerials(old.serials) + parseSerials(new.serials)).joinToString(", "),
-        minQty = if (new.minQty > 0) new.minQty else old.minQty
+        minQty = if (new.minQty > 0) new.minQty else old.minQty,
+        updated = maxOf(old.updated, new.updated)
     )
     return stock.toMutableList().also { it[idx] = merged }
 }
@@ -476,9 +481,12 @@ internal fun csvEscape(s: String): String {
 }
 
 private fun buildCsv(list: List<MaterialItem>): String = buildString {
-    append("Compañía;Código;Material;Cantidad;Mínimo;Números de serie\n")
+    append("Compañía;Código;Material;Cantidad;Mínimo;Números de serie;Última modificación\n")
     list.forEach {
-        append(listOf(it.company, it.code, it.name, it.qty.toString(), it.minQty.toString(), it.serials)
+        append(listOf(
+            it.company, it.code, it.name, it.qty.toString(), it.minQty.toString(), it.serials,
+            if (it.updated > 0) formatTime(it.updated) else ""
+        )
             .joinToString(";") { f -> csvEscape(f) })
         append("\n")
     }
@@ -497,6 +505,7 @@ private fun reportLines(company: String, list: List<MaterialItem>): List<String>
         var l = "${it.code}  -  ${it.name}  -  x${it.qty}"
         if (it.minQty > 0) l += "  (mín. ${it.minQty})"
         if (it.isLow) l += "  [STOCK BAJO]"
+        if (it.updated > 0) l += "  (${formatTime(it.updated)})"
         lines += l
         if (it.serials.isNotBlank()) lines += "      Series: ${it.serials}"
     }
@@ -610,10 +619,11 @@ private class CompanyDraft(val original: Company?, name: String, logo: String?, 
 }
 
 @Composable
-private fun WithdrawDialog(item: MaterialItem, onConfirm: (MaterialItem) -> Unit, onDismiss: () -> Unit) {
+private fun WithdrawDialog(item: MaterialItem, onConfirm: (MaterialItem, String) -> Unit, onDismiss: () -> Unit) {
     val ctx = LocalContext.current
     var qty by remember { mutableStateOf("1") }
     var serials by remember { mutableStateOf("") }
+    var person by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
@@ -650,6 +660,11 @@ private fun WithdrawDialog(item: MaterialItem, onConfirm: (MaterialItem) -> Unit
                     ) { Text("Escanear serie") }
                     Text("Series disponibles: ${item.serials}", style = MaterialTheme.typography.bodySmall)
                 }
+                OutlinedTextField(
+                    value = person, onValueChange = { person = it },
+                    label = { Text("Entregado a (opcional)") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         },
@@ -673,7 +688,13 @@ private fun WithdrawDialog(item: MaterialItem, onConfirm: (MaterialItem) -> Unit
                     error = msg
                 } else {
                     val remaining = have.filter { it.uppercase() !in outU }
-                    onConfirm(item.copy(qty = item.qty - q, serials = remaining.joinToString(", ")))
+                    onConfirm(
+                        item.copy(
+                            qty = item.qty - q, serials = remaining.joinToString(", "),
+                            updated = System.currentTimeMillis()
+                        ),
+                        person.trim()
+                    )
                 }
             }) { Text("Retirar") }
         },
@@ -781,7 +802,10 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     var qty by rememberSaveable { mutableStateOf("1") }
     var minQ by rememberSaveable { mutableStateOf("") }
     var serial by rememberSaveable { mutableStateOf("") }
+    var person by rememberSaveable { mutableStateOf("") }
     var query by rememberSaveable { mutableStateOf("") }
+    var stateFilter by rememberSaveable { mutableStateOf("Todos") }
+    var invRange by rememberTimeRange()
     var error by rememberSaveable { mutableStateOf<String?>(null) }
 
     var toDelete by remember { mutableStateOf<MaterialItem?>(null) }
@@ -810,11 +834,20 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     val cName = currentCompany.name
     val current = stock.filter { it.company == cName }
     val q = query.trim()
-    val shown = if (q.isEmpty()) current else current.filter {
-        it.code.contains(q, ignoreCase = true) ||
-                it.name.contains(q, ignoreCase = true) ||
-                it.serials.contains(q, ignoreCase = true)
+    val shown = current.filter { m ->
+        (q.isEmpty() ||
+                m.code.contains(q, ignoreCase = true) ||
+                m.name.contains(q, ignoreCase = true) ||
+                m.serials.contains(q, ignoreCase = true)) &&
+                when (stateFilter) {
+                    "Con stock" -> m.qty > 0
+                    "Quiebre" -> m.needsAlert
+                    "Sin stock" -> m.qty == 0
+                    else -> true
+                } &&
+                (!invRange.isActive || (m.updated > 0 && invRange.contains(m.updated)))
     }
+    val invFiltered = q.isNotEmpty() || stateFilter != "Todos" || invRange.isActive
     val lowCount = current.count { it.needsAlert }
     val companyMovements = movements.filter { it.company == cName }
     val companyScans = scans.filter { it.company == cName }
@@ -835,12 +868,15 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     }
 
     /** Registra un ingreso o rebaja. [item] es el material ya con su stock final. */
-    fun logMove(item: MaterialItem, entered: Int, withdrawn: Int, serials: String = "", note: String = "") {
+    fun logMove(
+        item: MaterialItem, entered: Int, withdrawn: Int,
+        serials: String = "", note: String = "", person: String = ""
+    ) {
         if (entered == 0 && withdrawn == 0) return
         persistMovements(
             movements + Movement(
                 item.company, System.currentTimeMillis(), item.code, item.name,
-                serials, entered, withdrawn, item.qty, note
+                serials, entered, withdrawn, item.qty, note, person
             )
         )
     }
@@ -1006,39 +1042,43 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
             rememberName(prefs, code, name)
             val updatedStock = addItem(
                 stock,
-                MaterialItem(cName, code.trim(), name.trim(), quantity, newSerials.joinToString(", "), minV)
+                MaterialItem(
+                    cName, code.trim(), name.trim(), quantity, newSerials.joinToString(", "), minV,
+                    System.currentTimeMillis()
+                )
             )
             persist(updatedStock)
             updatedStock.firstOrNull { it.company == cName && it.code.equals(code.trim(), ignoreCase = true) }
-                ?.let { logMove(it, quantity, 0, newSerials.joinToString(", ")) }
-            code = ""; name = ""; qty = "1"; minQ = ""; serial = ""
+                ?.let { logMove(it, quantity, 0, newSerials.joinToString(", "), person = person.trim()) }
+            code = ""; name = ""; qty = "1"; minQ = ""; serial = ""; person = ""
         }
     }
 
     fun exportCsv() {
         val f = File(exportDir(ctx), "inventario_${cName}_${stamp("yyyyMMdd_HHmm")}.csv")
         // BOM UTF-8 para que Excel muestre bien tildes y ñ.
-        f.writeText("\uFEFF" + buildCsv(current), Charsets.UTF_8)
+        f.writeText("\uFEFF" + buildCsv(shown), Charsets.UTF_8)
         shareFile(ctx, f, "text/csv", "Inventario $cName", "Exportar / enviar inventario")
     }
 
     fun makePdf(dir: File): File {
         val f = File(dir, "inventario_${cName}_${stamp("yyyyMMdd_HHmm")}.pdf")
-        writePdf(f, "INVENTARIO $cName", reportLines(cName, current), loadLogo(ctx, currentCompany.logo))
+        val title = if (invFiltered) "INVENTARIO $cName (filtrado)" else "INVENTARIO $cName"
+        writePdf(f, title, reportLines(cName, shown), loadLogo(ctx, currentCompany.logo))
         return f
     }
 
     fun sharePdf() = shareFile(ctx, makePdf(exportDir(ctx)), "application/pdf", "Inventario $cName", "Compartir PDF")
 
-    fun exportMovements() {
+    fun exportMovements(list: List<Movement>) {
         val f = File(exportDir(ctx), "movimientos_${cName}_${stamp("yyyyMMdd_HHmm")}.csv")
-        f.writeText("\uFEFF" + buildMovementsCsv(companyMovements.sortedBy { it.time }), Charsets.UTF_8)
+        f.writeText("\uFEFF" + buildMovementsCsv(list.sortedBy { it.time }), Charsets.UTF_8)
         shareFile(ctx, f, "text/csv", "Ingresos y rebajas $cName", "Exportar movimientos")
     }
 
-    fun exportScans() {
+    fun exportScans(list: List<ScanRecord>) {
         val f = File(exportDir(ctx), "lecturas_${cName}_${stamp("yyyyMMdd_HHmm")}.csv")
-        f.writeText("\uFEFF" + buildScansCsv(companyScans.sortedBy { it.time }), Charsets.UTF_8)
+        f.writeText("\uFEFF" + buildScansCsv(list.sortedBy { it.time }), Charsets.UTF_8)
         shareFile(ctx, f, "text/csv", "Lecturas $cName", "Exportar lecturas")
     }
 
@@ -1077,17 +1117,17 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                         onClick = {}
                     )
                     DropdownMenuItem(
-                        enabled = current.isNotEmpty(),
+                        enabled = shown.isNotEmpty(),
                         text = { Text("Imprimir inventario") },
                         onClick = { showMenu = false; printInventory() }
                     )
                     DropdownMenuItem(
-                        enabled = current.isNotEmpty(),
+                        enabled = shown.isNotEmpty(),
                         text = { Text("Compartir informe PDF") },
                         onClick = { showMenu = false; sharePdf() }
                     )
                     DropdownMenuItem(
-                        enabled = current.isNotEmpty(),
+                        enabled = shown.isNotEmpty(),
                         text = { Text("Exportar CSV") },
                         onClick = { showMenu = false; exportCsv() }
                     )
@@ -1162,7 +1202,9 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                 when (tab) {
                     1 -> MovementsTab(
                         movements = companyMovements,
-                        onExport = { exportMovements() },
+                        stock = current,
+                        allStock = stock,
+                        onExport = { exportMovements(it) },
                         modifier = Modifier.weight(1f)
                     )
                     2 -> BreakTab(
@@ -1178,7 +1220,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                             rememberName(prefs, s.code, newName)
                         },
                         onDelete = { s -> persistScans(scans.filter { it.id != s.id }) },
-                        onExport = { exportScans() },
+                        onExport = { exportScans(it) },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -1286,6 +1328,13 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                     Text("Escanear serie")
                 }
             }
+            item {
+                OutlinedTextField(
+                    value = person, onValueChange = { person = it },
+                    label = { Text("Recibido por (opcional)") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
+            }
             error?.let { msg ->
                 item { Text(msg, color = MaterialTheme.colorScheme.error) }
             }
@@ -1296,7 +1345,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
             }
             item {
                 Button(
-                    enabled = current.isNotEmpty(),
+                    enabled = shown.isNotEmpty(),
                     onClick = { printInventory() },
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("Imprimir inventario de $cName") }
@@ -1304,12 +1353,12 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
-                        enabled = current.isNotEmpty(),
+                        enabled = shown.isNotEmpty(),
                         onClick = { exportCsv() },
                         modifier = Modifier.weight(1f)
                     ) { Text("Exportar CSV") }
                     OutlinedButton(
-                        enabled = current.isNotEmpty(),
+                        enabled = shown.isNotEmpty(),
                         onClick = { sharePdf() },
                         modifier = Modifier.weight(1f)
                     ) { Text("Informe PDF") }
@@ -1337,7 +1386,23 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                     singleLine = true, modifier = Modifier.fillMaxWidth()
                 )
             }
-            if (q.isNotEmpty()) {
+            item {
+                OptionChips(
+                    options = listOf(
+                        "Todos" to "Todos", "Con stock" to "Con stock",
+                        "Quiebre" to "Quiebre", "Sin stock" to "Sin stock"
+                    ),
+                    selected = stateFilter,
+                    onSelect = { stateFilter = it }
+                )
+            }
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Última modificación", style = MaterialTheme.typography.labelLarge)
+                    TimeRangeFilter(range = invRange, onChange = { invRange = it })
+                }
+            }
+            if (invFiltered) {
                 item {
                     Text(
                         if (shown.isEmpty()) "Sin resultados." else "Mostrando ${shown.size} de ${current.size} materiales",
@@ -1366,6 +1431,9 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                             )
                         }
                         if (m.serials.isNotBlank()) Text("Series: ${m.serials}")
+                        if (m.updated > 0) {
+                            Text("Última modificación: ${formatTime(m.updated)}", style = MaterialTheme.typography.bodySmall)
+                        }
                         Row {
                             TextButton(enabled = m.qty > 0, onClick = { toWithdraw = m }) { Text("Retirar") }
                             TextButton(onClick = { toEdit = m }) { Text("Editar") }
@@ -1398,11 +1466,11 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     toWithdraw?.let { m ->
         WithdrawDialog(
             item = m,
-            onConfirm = { updated ->
+            onConfirm = { updated, who ->
                 persist(stock.map { if (it == m) updated else it })
                 val left = parseSerials(updated.serials).map { it.uppercase() }.toSet()
                 val removed = parseSerials(m.serials).filter { it.uppercase() !in left }
-                logMove(updated, 0, m.qty - updated.qty, removed.joinToString(", "))
+                logMove(updated, 0, m.qty - updated.qty, removed.joinToString(", "), person = who)
                 checkBreak(m, updated)
                 toWithdraw = null
             },
@@ -1414,7 +1482,8 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
         EditItemDialog(
             item = m,
             stock = stock,
-            onSave = { updated ->
+            onSave = { edited ->
+                val updated = edited.copy(updated = System.currentTimeMillis())
                 persist(stock.map { if (it == m) updated else it })
                 val diff = updated.qty - m.qty
                 if (diff > 0) logMove(updated, diff, 0, note = "Ajuste manual")
@@ -1430,7 +1499,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
         SetMinDialog(
             item = m,
             onSave = { v ->
-                val updated = m.copy(minQty = v)
+                val updated = m.copy(minQty = v, updated = System.currentTimeMillis())
                 persist(stock.map { if (it == m) updated else it })
                 checkBreak(m, updated)
                 minTarget = null

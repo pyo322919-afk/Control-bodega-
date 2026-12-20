@@ -44,6 +44,7 @@ internal fun MovementsTab(
     stock: List<MaterialItem>,
     allStock: List<MaterialItem>,
     onExport: (List<Movement>) -> Unit,
+    onReceipt: (Movement) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var view by rememberSaveable { mutableStateOf(0) } // 0 movimientos, 1 trazabilidad por serie
@@ -103,7 +104,8 @@ internal fun MovementsTab(
         item {
             OptionChips(
                 options = listOf(
-                    "Todos" to "Todos", "Ingreso" to "Ingresos", "Retiro" to "Retiros", "Ajuste" to "Ajustes"
+                    "Todos" to "Todos", "Ingreso" to "Ingresos", "Retiro" to "Retiros",
+                    "Traslado" to "Traslados", "Ajuste" to "Ajustes"
                 ),
                 selected = kind,
                 onSelect = { kind = it }
@@ -136,15 +138,31 @@ internal fun MovementsTab(
                     Text(m.name, style = MaterialTheme.typography.titleSmall)
                     Text("Código: ${m.code}")
                     if (m.serials.isNotBlank()) Text("Serie(s): ${m.serials}")
-                    if (m.person.isNotBlank()) {
-                        Text((if (m.kindLabel == "Ingreso") "Recibido por: " else "Entregado a: ") + m.person)
+                    if (m.warehouse.isNotBlank()) {
+                        Text(
+                            (if (m.kindLabel == "Traslado") "Bodega destino: " else "Bodega: ") + m.warehouse
+                        )
                     }
+                    if (m.reason.isNotBlank()) Text("Motivo: ${m.reason}")
+                    if (m.person.isNotBlank()) {
+                        Text(
+                            when (m.kindLabel) {
+                                "Ingreso" -> "Recibido por: "
+                                "Traslado" -> "Responsable: "
+                                else -> "Entregado a: "
+                            } + m.person
+                        )
+                    }
+                    if (m.responsible.isNotBlank()) Text("Entrega: ${m.responsible}")
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         Text("Ingresada: ${m.entered}")
                         Text("Rebajada: ${m.withdrawn}")
                     }
                     Text("Stock total: ${m.stockAfter}", fontWeight = FontWeight.Bold)
                     if (m.note.isNotBlank()) Text(m.note, style = MaterialTheme.typography.bodySmall)
+                    if (m.receipt.isNotBlank()) {
+                        TextButton(onClick = { onReceipt(m) }) { Text("Comprobante ${m.receipt}") }
+                    }
                 }
             }
         }
@@ -193,7 +211,7 @@ internal fun BreakTab(
             ) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(m.name, style = MaterialTheme.typography.titleSmall)
-                    Text("Código: ${m.code}")
+                    Text("Código: ${m.code}  ·  ${m.warehouse}")
                     Text(
                         if (m.qty == 0) "SIN STOCK" else "STOCK BAJO",
                         color = MaterialTheme.colorScheme.error,
@@ -225,7 +243,7 @@ internal fun BreakTab(
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text(m.name, style = MaterialTheme.typography.titleSmall)
-                            Text("Código: ${m.code}  ·  Stock: ${m.qty}")
+                            Text("Código: ${m.code}  ·  ${m.warehouse}  ·  Stock: ${m.qty}")
                         }
                         TextButton(onClick = { onSetMin(m) }) { Text("Fijar mínimo") }
                     }

@@ -18,13 +18,22 @@ data class Movement(
     val withdrawn: Int,
     val stockAfter: Int,
     val note: String = "",
-    /** Quién recibió (ingreso) o a quién se entregó (retiro). Vacío si no se indicó. */
-    val person: String = ""
+    /** Quién recibió (ingreso), a quién se entregó (retiro) o quién hizo el traslado. */
+    val person: String = "",
+    /** Bodega del movimiento (en un traslado, la bodega de destino). */
+    val warehouse: String = "",
+    /** Quién entregó o autorizó la salida. */
+    val responsible: String = "",
+    /** Motivo de la salida (entrega a técnico, instalación, baja…). */
+    val reason: String = "",
+    /** Número del comprobante de salida (vacío si no tiene). */
+    val receipt: String = ""
 ) {
     /** Tipo de movimiento, deducido de las cantidades y la nota. */
     val kindLabel: String
         get() = when {
             note.startsWith("Ajuste") -> "Ajuste"
+            note.startsWith("Traslado") -> "Traslado"
             entered > 0 -> "Ingreso"
             else -> "Retiro"
         }
@@ -60,7 +69,11 @@ internal fun loadMovements(prefs: SharedPreferences): List<Movement> {
                 withdrawn = o.optInt("out", 0),
                 stockAfter = o.optInt("stock", 0),
                 note = o.optString("note", ""),
-                person = o.optString("person", "")
+                person = o.optString("person", ""),
+                warehouse = o.optString("wh", ""),
+                responsible = o.optString("resp", ""),
+                reason = o.optString("reason", ""),
+                receipt = o.optString("receipt", "")
             )
         }.getOrNull()
     }
@@ -81,19 +94,24 @@ internal fun saveMovements(prefs: SharedPreferences, list: List<Movement>) {
                 .put("stock", m.stockAfter)
                 .put("note", m.note)
                 .put("person", m.person)
+                .put("wh", m.warehouse)
+                .put("resp", m.responsible)
+                .put("reason", m.reason)
+                .put("receipt", m.receipt)
         )
     }
     prefs.edit().putString("movements", array.toString()).apply()
 }
 
 internal fun buildMovementsCsv(list: List<Movement>): String = buildString {
-    append("Fecha y hora;Tipo;Código o serie;Nombre producto;Cantidad ingresada;Cantidad rebajada;Stock total;Responsable o destinatario;Detalle\n")
+    append("Fecha y hora;Tipo;Código o serie;Nombre producto;Cantidad ingresada;Cantidad rebajada;Stock total;Responsable o destinatario;Bodega;Motivo;Quien entrega;Comprobante;Detalle\n")
     list.forEach {
         val codeOrSerial = if (it.serials.isBlank()) it.code else "${it.code} (${it.serials})"
         append(
             listOf(
                 formatTime(it.time), it.kindLabel, codeOrSerial, it.name,
-                it.entered.toString(), it.withdrawn.toString(), it.stockAfter.toString(), it.person, it.note
+                it.entered.toString(), it.withdrawn.toString(), it.stockAfter.toString(), it.person,
+                it.warehouse, it.reason, it.responsible, it.receipt, it.note
             ).joinToString(";") { f -> csvEscape(f) }
         )
         append("\n")
@@ -140,4 +158,60 @@ internal fun buildScansCsv(list: List<ScanRecord>): String = buildString {
         append(listOf(formatTime(it.time), it.code, it.name).joinToString(";") { f -> csvEscape(f) })
         append("\n")
     }
+}
+
+// ---------------------------------------------------------------- bodegas y comprobantes
+
+/** Bodega que existe desde siempre; los materiales anteriores a las bodegas quedan aquí. */
+internal const val DEFAULT_WAREHOUSE = "Bodega Chillán"
+
+internal fun loadWarehouses(prefs: SharedPreferences, items: List<MaterialItem>): List<String> {
+    val array = runCatching { JSONArray(prefs.getString("warehouses", "[]")) }.getOrNull()
+    val saved = if (array == null) emptyList()
+    else (0 until array.length()).mapNotNull { array.optString(it).takeIf { n -> n.isNotBlank() } }
+    // Si un material está en una bodega que no figura en la lista, no se pierde.
+    return (saved.ifEmpty { listOf(DEFAULT_WAREHOUSE) } + items.map { it.warehouse }.filter { it.isNotBlank() })
+        .distinct()
+}
+
+internal fun saveWarehouses(prefs: SharedPreferences, list: List<String>) {
+    val array = JSONArray()
+    list.forEach { array.put(it) }
+    prefs.edit().putString("warehouses", array.toString()).apply()
+}
+
+/** Siguiente número de comprobante de salida: S-0001, S-0002… */
+internal fun nextReceipt(prefs: SharedPreferences): String {
+    val n = prefs.getInt("receipt_seq", 0) + 1
+    prefs.edit().putInt("receipt_seq", n).apply()
+    return "S-%04d".format(n)
+}
+
+/** Motivos de salida que se ofrecen al retirar stock. */
+internal val WITHDRAW_REASONS = listOf(
+    "Entrega a técnico", "Instalación", "Devolución a proveedor", "Baja / merma", "Otro"
+)
+
+/** Texto del comprobante de salida (se imprime con el logo de la compañía). */
+internal fun receiptLines(m: Movement): List<String> {
+    val lines = mutableListOf(
+        "Compañía: ${m.company}",
+        "Fecha y hora: ${formatTime(m.time)}"
+    )
+    if (m.warehouse.isNotBlank()) lines += "Bodega: ${m.warehouse}"
+    lines += ""
+    lines += "Material: ${m.name}"
+    lines += "Código: ${m.code}"
+    lines += "Cantidad entregada: ${m.withdrawn}"
+    if (m.serials.isNotBlank()) lines += "Series: ${m.serials}"
+    if (m.reason.isNotBlank()) lines += "Motivo: ${m.reason}"
+    if (m.person.isNotBlank()) lines += "Entregado a: ${m.person}"
+    if (m.responsible.isNotBlank()) lines += "Entrega: ${m.responsible}"
+    if (m.note.isNotBlank()) lines += "Observación: ${m.note}"
+    lines += ""
+    lines += ""
+    lines += "Firma de quien entrega: ______________________________"
+    lines += ""
+    lines += "Firma de quien recibe:  ______________________________"
+    return lines
 }

@@ -116,7 +116,10 @@ internal fun LazyListScope.serialTraceItems(
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(serial, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                 Text(
-                    if (holder != null) "En bodega: ${holder.name} (${holder.code})"
+                    if (holder != null) {
+                        "En bodega: ${holder.name} (${holder.code}) · ${holder.warehouse}" +
+                                if (holder.location.isNotBlank()) " · ${holder.location}" else ""
+                    }
                     else "Ya no está en la bodega"
                 )
                 if (isDup) {
@@ -127,10 +130,16 @@ internal fun LazyListScope.serialTraceItems(
                 }
                 history.forEach { m ->
                     val who = if (m.person.isBlank()) "" else {
-                        (if (m.kindLabel == "Ingreso") " · recibido por " else " · entregado a ") + m.person
+                        when (m.kindLabel) {
+                            "Ingreso" -> " · recibido por "
+                            "Traslado" -> " · responsable "
+                            else -> " · entregado a "
+                        } + m.person
                     }
                     Text(
                         "${formatTime(m.time)} · ${m.kindLabel}$who" +
+                                (if (m.reason.isNotBlank()) " · ${m.reason}" else "") +
+                                (if (m.receipt.isNotBlank()) " · ${m.receipt}" else "") +
                                 if (m.note.isNotBlank()) " · ${m.note}" else "",
                         style = MaterialTheme.typography.bodySmall
                     )

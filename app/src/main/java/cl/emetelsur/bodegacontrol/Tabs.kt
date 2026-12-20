@@ -46,11 +46,26 @@ internal fun MovementsTab(
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     val q = query.trim()
-    val ordered = movements.sortedByDescending { it.time }
+    var period by rememberSaveable { mutableStateOf(0) }
+    val since = periodStart(period)
+    var kindF by rememberSaveable { mutableStateOf(0) }
+    val ordered = movements.sortedByDescending { it.time }.filter { since == 0L || it.time >= since }.filter {
+        when (kindF) {
+            1 -> kindOf(it) == K_IN
+            2 -> kindOf(it) == K_OUT
+            3 -> kindOf(it) == K_MOVE
+            4 -> kindOf(it) in setOf(K_ADJ, K_EDIT, K_COUNT, K_DEL)
+            else -> true
+        }
+    }
     val shown = if (q.isEmpty()) ordered else ordered.filter {
         it.code.contains(q, ignoreCase = true) ||
                 it.name.contains(q, ignoreCase = true) ||
-                it.serials.contains(q, ignoreCase = true)
+                it.serials.contains(q, ignoreCase = true) ||
+                it.person.contains(q, ignoreCase = true) ||
+                it.deliveredTo.contains(q, ignoreCase = true) ||
+                it.warehouse.contains(q, ignoreCase = true) ||
+                it.note.contains(q, ignoreCase = true)
     }
 
     LazyColumn(
@@ -87,31 +102,18 @@ internal fun MovementsTab(
         item {
             OutlinedTextField(
                 value = query, onValueChange = { query = it },
-                label = { Text("Buscar por código, nombre o serie") },
+                label = { Text("Buscar por código, nombre, serie, persona o bodega") },
                 singleLine = true, modifier = Modifier.fillMaxWidth()
             )
         }
+        item { ChipRow("Período", PERIODS, period) { period = it } }
+        item { ChipRow("Tipo", listOf("Todos", "Ingresos", "Retiros", "Traslados", "Cambios"), kindF) { kindF = it } }
         if (movements.isEmpty()) {
             item { Text("Aún no hay movimientos. Agrega o retira stock en la pestaña Inventario.") }
         } else if (shown.isEmpty()) {
             item { Text("Sin resultados.") }
         }
-        items(shown) { m ->
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(formatTime(m.time), style = MaterialTheme.typography.bodySmall)
-                    Text(m.name, style = MaterialTheme.typography.titleSmall)
-                    Text("Código: ${m.code}")
-                    if (m.serials.isNotBlank()) Text("Serie(s): ${m.serials}")
-                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        Text("Ingresada: ${m.entered}")
-                        Text("Rebajada: ${m.withdrawn}")
-                    }
-                    Text("Stock total: ${m.stockAfter}", fontWeight = FontWeight.Bold)
-                    if (m.note.isNotBlank()) Text(m.note, style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        }
+        items(shown) { m -> MovementCard(m) }
     }
 }
 
@@ -121,6 +123,7 @@ internal fun MovementsTab(
 internal fun BreakTab(
     items: List<MaterialItem>,
     onSetMin: (MaterialItem) -> Unit,
+    canEdit: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val broken = items.filter { it.needsAlert }.sortedBy { it.qty - it.minQty }
@@ -168,7 +171,7 @@ internal fun BreakTab(
                                 if (m.minQty > 0) "Mínimo: ${m.minQty}  ·  Faltan: ${(m.minQty - m.qty).coerceAtLeast(0)}"
                                 else "Sin mínimo definido"
                     )
-                    TextButton(onClick = { onSetMin(m) }) {
+                    if (canEdit) TextButton(onClick = { onSetMin(m) }) {
                         Text(if (m.minQty > 0) "Cambiar mínimo" else "Fijar mínimo")
                     }
                 }
@@ -191,7 +194,7 @@ internal fun BreakTab(
                             Text(m.name, style = MaterialTheme.typography.titleSmall)
                             Text("Código: ${m.code}  ·  Stock: ${m.qty}")
                         }
-                        TextButton(onClick = { onSetMin(m) }) { Text("Fijar mínimo") }
+                        if (canEdit) TextButton(onClick = { onSetMin(m) }) { Text("Fijar mínimo") }
                     }
                 }
             }
@@ -249,7 +252,9 @@ internal fun ScannerTab(
     var error by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf<ScanRecord?>(null) }
     var deleting by remember { mutableStateOf<ScanRecord?>(null) }
-    val ordered = scans.sortedByDescending { it.time }
+    var period by rememberSaveable { mutableStateOf(0) }
+    val since = periodStart(period)
+    val ordered = scans.sortedByDescending { it.time }.filter { since == 0L || it.time >= since }
 
     fun startScan() {
         scanQr(ctx, onResult = { raw ->
@@ -318,6 +323,7 @@ internal fun ScannerTab(
                 TextButton(enabled = scans.isNotEmpty(), onClick = onExport) { Text("Exportar CSV") }
             }
         }
+        item { ChipRow("Período", PERIODS, period) { period = it } }
         if (scans.isEmpty()) {
             item { Text("Aún no hay lecturas. Cada código que escanees quedará guardado aquí con su nombre.") }
         }

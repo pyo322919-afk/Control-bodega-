@@ -8,10 +8,10 @@ android {
     compileSdk = 35
     defaultConfig {
         applicationId = "cl.emetelsur.bodegacontrol"
-        minSdk = 23
+        minSdk = 24
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 5
+        versionName = "1.4"
     }
     buildFeatures { compose = true }
     compileOptions {
@@ -28,6 +28,9 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
-    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
+    // Lector de códigos propio de la app (cámara + ZXing), sin Google Play Services.
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    // Informe programado: tarea que se ejecuta a la hora elegida aunque la app esté cerrada.
+    implementation("androidx.work:work-runtime:2.10.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

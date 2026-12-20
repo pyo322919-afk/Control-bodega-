@@ -17,8 +17,18 @@ data class Movement(
     val entered: Int,
     val withdrawn: Int,
     val stockAfter: Int,
-    val note: String = ""
-)
+    val note: String = "",
+    /** Quién recibió (ingreso) o a quién se entregó (retiro). Vacío si no se indicó. */
+    val person: String = ""
+) {
+    /** Tipo de movimiento, deducido de las cantidades y la nota. */
+    val kindLabel: String
+        get() = when {
+            note.startsWith("Ajuste") -> "Ajuste"
+            entered > 0 -> "Ingreso"
+            else -> "Retiro"
+        }
+}
 
 /** Una lectura del escáner: queda guardada con su código y nombre. */
 data class ScanRecord(
@@ -49,7 +59,8 @@ internal fun loadMovements(prefs: SharedPreferences): List<Movement> {
                 entered = o.optInt("in", 0),
                 withdrawn = o.optInt("out", 0),
                 stockAfter = o.optInt("stock", 0),
-                note = o.optString("note", "")
+                note = o.optString("note", ""),
+                person = o.optString("person", "")
             )
         }.getOrNull()
     }
@@ -69,19 +80,20 @@ internal fun saveMovements(prefs: SharedPreferences, list: List<Movement>) {
                 .put("out", m.withdrawn)
                 .put("stock", m.stockAfter)
                 .put("note", m.note)
+                .put("person", m.person)
         )
     }
     prefs.edit().putString("movements", array.toString()).apply()
 }
 
 internal fun buildMovementsCsv(list: List<Movement>): String = buildString {
-    append("Fecha de ingreso;Código o serie;Nombre producto;Cantidad ingresada;Cantidad rebajada;Stock total;Detalle\n")
+    append("Fecha y hora;Tipo;Código o serie;Nombre producto;Cantidad ingresada;Cantidad rebajada;Stock total;Responsable o destinatario;Detalle\n")
     list.forEach {
         val codeOrSerial = if (it.serials.isBlank()) it.code else "${it.code} (${it.serials})"
         append(
             listOf(
-                formatTime(it.time), codeOrSerial, it.name,
-                it.entered.toString(), it.withdrawn.toString(), it.stockAfter.toString(), it.note
+                formatTime(it.time), it.kindLabel, codeOrSerial, it.name,
+                it.entered.toString(), it.withdrawn.toString(), it.stockAfter.toString(), it.person, it.note
             ).joinToString(";") { f -> csvEscape(f) }
         )
         append("\n")

@@ -122,7 +122,9 @@ data class MaterialItem(
     /** Fecha y hora (ms) en que el material entró al inventario; 0 = no se registró. */
     val addedAt: Long = 0L,
     /** Fecha y hora (ms) de la última modificación; 0 = no se registró. */
-    val updatedAt: Long = 0L
+    val updatedAt: Long = 0L,
+    /** Bodega donde está el material (cambia solo con un traslado). */
+    val warehouse: String = DEFAULT_WAREHOUSE
 ) {
     /** Último movimiento del material (modificación o, si no hay, ingreso). */
     val activity: Long get() = maxOf(updatedAt, addedAt)
@@ -201,7 +203,8 @@ internal fun loadItems(prefs: SharedPreferences): List<MaterialItem> {
                 o.optString("loc", ""),
                 o.optString("photo", "").takeIf { it.isNotEmpty() },
                 o.optLong("added", 0L),
-                o.optLong("updated", 0L)
+                o.optLong("updated", 0L),
+                o.optString("wh", "").ifBlank { DEFAULT_WAREHOUSE }
             )
         }.getOrNull()
     }
@@ -222,6 +225,7 @@ private fun saveItems(prefs: SharedPreferences, list: List<MaterialItem>) {
                 .put("photo", m.photo ?: "")
                 .put("added", m.addedAt)
                 .put("updated", m.updatedAt)
+                .put("wh", m.warehouse)
         )
     }
     prefs.edit().putString("items", array.toString()).apply()
@@ -498,10 +502,10 @@ internal fun csvEscape(s: String): String {
 }
 
 private fun buildCsv(list: List<MaterialItem>): String = buildString {
-    append("Compañía;Código;Material;Cantidad;Mínimo;Ubicación;Números de serie;Fecha de ingreso;Última modificación\n")
+    append("Compañía;Código;Material;Cantidad;Mínimo;Ubicación;Números de serie;Fecha de ingreso;Última modificación;Bodega\n")
     list.forEach {
         append(listOf(it.company, it.code, it.name, it.qty.toString(), it.minQty.toString(), it.location, it.serials,
-            formatTimeOrBlank(it.addedAt), formatTimeOrBlank(it.updatedAt))
+            formatTimeOrBlank(it.addedAt), formatTimeOrBlank(it.updatedAt), it.warehouse)
             .joinToString(";") { f -> csvEscape(f) })
         append("\n")
     }
@@ -523,6 +527,7 @@ internal fun reportLines(company: String, list: List<MaterialItem>, filterNote: 
         if (it.isLow) l += "  [STOCK BAJO]"
         lines += l
         if (it.location.isNotBlank()) lines += "      Ubicación: ${it.location}"
+        lines += "      Bodega: ${it.warehouse}"
         if (it.addedAt > 0L || it.updatedAt > 0L) {
             lines += "      Ingreso: ${formatTimeOrBlank(it.addedAt).ifBlank { "-" }}  ·  " +
                     "Modificado: ${formatTimeOrBlank(it.updatedAt).ifBlank { "-" }}"
@@ -661,10 +666,16 @@ private class CompanyDraft(val original: Company?, name: String, logo: String?, 
 }
 
 @Composable
-private fun WithdrawDialog(item: MaterialItem, onConfirm: (MaterialItem) -> Unit, onDismiss: () -> Unit) {
+private fun WithdrawDialog(
+    item: MaterialItem,
+    onConfirm: (updated: MaterialItem, person: String, deliveredTo: String) -> Unit,
+    onDismiss: () -> Unit
+) {
     val ctx = LocalContext.current
     var qty by remember { mutableStateOf("1") }
     var serials by remember { mutableStateOf("") }
+    var person by remember { mutableStateOf("") }
+    var deliveredTo by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
@@ -701,6 +712,16 @@ private fun WithdrawDialog(item: MaterialItem, onConfirm: (MaterialItem) -> Unit
                     ) { Text("Escanear serie") }
                     Text("Series disponibles: ${item.serials}", style = MaterialTheme.typography.bodySmall)
                 }
+                OutlinedTextField(
+                    value = person, onValueChange = { person = it },
+                    label = { Text("Retirado por (opcional)") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = deliveredTo, onValueChange = { deliveredTo = it },
+                    label = { Text("Entregado a (opcional)") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         },
@@ -724,7 +745,10 @@ private fun WithdrawDialog(item: MaterialItem, onConfirm: (MaterialItem) -> Unit
                     error = msg
                 } else {
                     val remaining = have.filter { it.uppercase() !in outU }
-                    onConfirm(item.copy(qty = item.qty - q, serials = remaining.joinToString(", ")))
+                    onConfirm(
+                        item.copy(qty = item.qty - q, serials = remaining.joinToString(", ")),
+                        person.trim(), deliveredTo.trim()
+                    )
                 }
             }) { Text("Retirar") }
         },
@@ -876,6 +900,9 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     var minQ by rememberSaveable { mutableStateOf("") }
     var serial by rememberSaveable { mutableStateOf("") }
     var loc by rememberSaveable { mutableStateOf("") }
+    var receivedBy by rememberSaveable { mutableStateOf("") }
+    var whIn by rememberSaveable { mutableStateOf(DEFAULT_WAREHOUSE) }
+    var whF by rememberSaveable { mutableStateOf("") }
     var statusF by rememberSaveable { mutableStateOf(0) }
     var periodF by rememberSaveable { mutableStateOf(0) }
     var sortF by rememberSaveable { mutableStateOf(0) }
@@ -885,6 +912,8 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     var toDelete by remember { mutableStateOf<MaterialItem?>(null) }
     var toWithdraw by remember { mutableStateOf<MaterialItem?>(null) }
     var toEdit by remember { mutableStateOf<MaterialItem?>(null) }
+    var toTransfer by remember { mutableStateOf<MaterialItem?>(null) }
+    var historyOf by remember { mutableStateOf<MaterialItem?>(null) }
     var showCompanies by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf<CompanyDraft?>(null) }
     var draftError by remember { mutableStateOf<String?>(null) }
@@ -911,6 +940,9 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     val currentCompany = companies.firstOrNull { it.name == company } ?: companies.first()
     val cName = currentCompany.name
     val current = stock.filter { it.company == cName }
+    val warehouses = current.map { it.warehouse }.distinct().sorted()
+    val allWarehouses = (stock.map { it.warehouse } + DEFAULT_WAREHOUSE).distinct().sorted()
+    val whActive = whF.takeIf { it in warehouses } ?: ""
     val q = query.trim()
     val since = periodStart(periodF)
     val filtered = current.filter {
@@ -925,18 +957,20 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                     3 -> it.qty == 0
                     else -> true
                 } &&
-                (since == 0L || it.activity >= since)
+                (since == 0L || it.activity >= since) &&
+                (whActive.isEmpty() || it.warehouse == whActive)
     }
     val shown = when (sortF) {
         1 -> filtered.sortedByDescending { it.activity }
         2 -> filtered.sortedBy { it.name.lowercase() }
         else -> filtered
     }
-    val filtersOn = q.isNotEmpty() || statusF != 0 || periodF != 0
+    val filtersOn = q.isNotEmpty() || statusF != 0 || periodF != 0 || whActive.isNotEmpty()
     val filterNote = listOfNotNull(
         if (q.isNotEmpty()) "búsqueda \"$q\"" else null,
         if (statusF != 0) STATUS_OPTIONS[statusF].lowercase() else null,
-        if (periodF != 0) "actividad ${PERIODS[periodF].lowercase()}" else null
+        if (periodF != 0) "actividad ${PERIODS[periodF].lowercase()}" else null,
+        if (whActive.isNotEmpty()) "bodega $whActive" else null
     ).joinToString(", ")
     val lowCount = current.count { it.needsAlert }
     val companyMovements = movements.filter { it.company == cName }
@@ -973,14 +1007,29 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
         saveScans(prefs, list)
     }
 
-    /** Registra un ingreso o rebaja. [item] es el material ya con su stock final. */
-    fun logMove(item: MaterialItem, entered: Int, withdrawn: Int, serials: String = "", note: String = "") {
-        if (entered == 0 && withdrawn == 0) return
+    /** Deja constancia de un evento (con o sin cambio de cantidad). [item] ya viene con su estado final. */
+    fun logEvent(
+        item: MaterialItem, kind: String, entered: Int = 0, withdrawn: Int = 0, serials: String = "",
+        note: String = "", person: String = "", deliveredTo: String = ""
+    ) {
         persistMovements(
             movements + Movement(
                 item.company, System.currentTimeMillis(), item.code, item.name,
-                serials, entered, withdrawn, item.qty, note
+                serials, entered, withdrawn, item.qty, note,
+                kind, person, deliveredTo, item.warehouse, AdminAuth.userName(auth)
             )
+        )
+    }
+
+    /** Registra un ingreso o rebaja. [item] es el material ya con su stock final. */
+    fun logMove(
+        item: MaterialItem, entered: Int, withdrawn: Int, serials: String = "", note: String = "",
+        kind: String = "", person: String = "", deliveredTo: String = ""
+    ) {
+        if (entered == 0 && withdrawn == 0) return
+        logEvent(
+            item, kind.ifBlank { if (entered > 0) K_IN else K_OUT },
+            entered, withdrawn, serials, note, person, deliveredTo
         )
     }
 
@@ -1134,7 +1183,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
             if (c == m.qty) return@forEach
             val upd = m.copy(qty = c)
             list = list.map { if (it == m) upd else it }
-            logMove(upd, maxOf(c - m.qty, 0), maxOf(m.qty - c, 0), note = "Inventario físico")
+            logMove(upd, maxOf(c - m.qty, 0), maxOf(m.qty - c, 0), note = "Inventario físico", kind = K_COUNT)
             checkBreak(m, upd)
             n++
         }
@@ -1232,13 +1281,14 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                 stock,
                 MaterialItem(
                     cName, code.trim(), name.trim(), quantity, newSerials.joinToString(", "), minV,
-                    location = loc.trim()
+                    location = loc.trim(),
+                    warehouse = whIn.trim().ifBlank { DEFAULT_WAREHOUSE }
                 )
             )
             persist(updatedStock)
             updatedStock.firstOrNull { it.company == cName && it.code.equals(code.trim(), ignoreCase = true) }
-                ?.let { logMove(it, quantity, 0, newSerials.joinToString(", ")) }
-            code = ""; name = ""; qty = "1"; minQ = ""; serial = ""; loc = ""
+                ?.let { logMove(it, quantity, 0, newSerials.joinToString(", "), kind = K_IN, person = receivedBy.trim()) }
+            code = ""; name = ""; qty = "1"; minQ = ""; serial = ""; loc = ""; receivedBy = ""
         }
     }
 
@@ -1572,6 +1622,20 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
             }
             item {
                 OutlinedTextField(
+                    value = whIn, onValueChange = { whIn = it },
+                    label = { Text("Bodega") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                OutlinedTextField(
+                    value = receivedBy, onValueChange = { receivedBy = it },
+                    label = { Text("Recibido por (opcional)") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                OutlinedTextField(
                     value = serial, onValueChange = { serial = it },
                     label = { Text("Números de serie (separados por coma)") },
                     modifier = Modifier.fillMaxWidth()
@@ -1636,6 +1700,14 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
             item { ChipRow("Estado", STATUS_OPTIONS, statusF) { statusF = it } }
             item { ChipRow("Actividad (ingreso o modificación)", PERIODS, periodF) { periodF = it } }
             item { ChipRow("Ordenar por", SORT_OPTIONS, sortF) { sortF = it } }
+            if (warehouses.size > 1) {
+                item {
+                    ChipRow(
+                        "Bodega", listOf("Todas") + warehouses,
+                        if (whActive.isEmpty()) 0 else warehouses.indexOf(whActive) + 1
+                    ) { i -> whF = if (i == 0) "" else warehouses[i - 1] }
+                }
+            }
             if (filtersOn) {
                 item {
                     Text(
@@ -1657,6 +1729,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                         Text("${m.name}  ·  ${m.qty} unidades", style = MaterialTheme.typography.titleSmall)
                         Text("Código: ${m.code}")
                         if (m.location.isNotBlank()) Text("Ubicación: ${m.location}")
+                        Text("Bodega: ${m.warehouse}")
                         if (m.addedAt > 0L) Text("Ingreso: ${formatTime(m.addedAt)}", style = MaterialTheme.typography.bodySmall)
                         if (m.updatedAt > m.addedAt) {
                             Text("Última modificación: ${formatTime(m.updatedAt)}", style = MaterialTheme.typography.bodySmall)
@@ -1680,6 +1753,10 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                         if (m.serials.isNotBlank()) Text("Series: ${m.serials}")
                         Row {
                             TextButton(enabled = m.qty > 0, onClick = { toWithdraw = m }) { Text("Retirar") }
+                            TextButton(onClick = { toTransfer = m }) { Text("Trasladar") }
+                            TextButton(onClick = { historyOf = m }) { Text("Historial") }
+                        }
+                        Row {
                             TextButton(onClick = { toEdit = m }) { Text("Editar") }
                             TextButton(onClick = { toDelete = m }) { Text("Eliminar") }
                             TextButton(onClick = {
@@ -1698,7 +1775,12 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
             title = { Text("Eliminar material") },
             text = { Text("¿Eliminar ${m.name} (${m.code}) del inventario de ${m.company}?") },
             confirmButton = {
-                TextButton(onClick = { persist(stock - m); deletePhotoFile(ctx, m.photo); toDelete = null }) { Text("Eliminar") }
+                TextButton(onClick = {
+                    persist(stock - m)
+                    logEvent(m.copy(qty = 0), K_DEL, note = "Material eliminado (quedaban ${m.qty} unidades)")
+                    deletePhotoFile(ctx, m.photo)
+                    toDelete = null
+                }) { Text("Eliminar") }
             },
             dismissButton = { TextButton(onClick = { toDelete = null }) { Text("Cancelar") } }
         )
@@ -1707,15 +1789,40 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     toWithdraw?.let { m ->
         WithdrawDialog(
             item = m,
-            onConfirm = { updated ->
+            onConfirm = { updated, who, to ->
                 persist(stock.map { if (it == m) updated else it })
                 val left = parseSerials(updated.serials).map { it.uppercase() }.toSet()
                 val removed = parseSerials(m.serials).filter { it.uppercase() !in left }
-                logMove(updated, 0, m.qty - updated.qty, removed.joinToString(", "))
+                logMove(
+                    updated, 0, m.qty - updated.qty, removed.joinToString(", "),
+                    kind = K_OUT, person = who, deliveredTo = to
+                )
                 checkBreak(m, updated)
                 toWithdraw = null
             },
             onDismiss = { toWithdraw = null }
+        )
+    }
+
+    toTransfer?.let { m ->
+        TransferDialog(
+            item = m,
+            warehouses = allWarehouses,
+            onConfirm = { dest, who ->
+                val updated = m.copy(warehouse = dest)
+                persist(stock.map { if (it == m) updated else it })
+                logEvent(updated, K_MOVE, note = "Trasladado de ${m.warehouse} a $dest", person = who)
+                toTransfer = null
+            },
+            onDismiss = { toTransfer = null }
+        )
+    }
+
+    historyOf?.let { m ->
+        HistoryDialog(
+            item = m,
+            history = movements.filter { it.company == m.company && it.code.equals(m.code, ignoreCase = true) },
+            onDismiss = { historyOf = null }
         )
     }
 
@@ -1725,9 +1832,24 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
             stock = stock,
             onSave = { updated ->
                 persist(stock.map { if (it == m) updated else it })
+                // Si cambia el código, el historial anterior pasa al código nuevo para no cortarse.
+                if (updated.code != m.code) {
+                    persistMovements(
+                        movements.map {
+                            if (it.company == m.company && it.code.equals(m.code, ignoreCase = true)) it.copy(code = updated.code)
+                            else it
+                        }
+                    )
+                }
                 val diff = updated.qty - m.qty
-                if (diff > 0) logMove(updated, diff, 0, note = "Ajuste manual")
-                if (diff < 0) logMove(updated, 0, -diff, note = "Ajuste manual")
+                val changes = describeChanges(m, updated)
+                when {
+                    diff != 0 -> logEvent(
+                        updated, K_ADJ, maxOf(diff, 0), maxOf(-diff, 0),
+                        note = "Ajuste manual" + if (changes.isNotBlank()) " · $changes" else ""
+                    )
+                    changes.isNotBlank() -> logEvent(updated, K_EDIT, note = changes)
+                }
                 checkBreak(m, updated)
                 toEdit = null
             },

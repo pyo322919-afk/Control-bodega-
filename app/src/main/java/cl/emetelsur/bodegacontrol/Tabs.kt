@@ -48,11 +48,24 @@ internal fun MovementsTab(
     val q = query.trim()
     var period by rememberSaveable { mutableStateOf(0) }
     val since = periodStart(period)
-    val ordered = movements.sortedByDescending { it.time }.filter { since == 0L || it.time >= since }
+    var kindF by rememberSaveable { mutableStateOf(0) }
+    val ordered = movements.sortedByDescending { it.time }.filter { since == 0L || it.time >= since }.filter {
+        when (kindF) {
+            1 -> kindOf(it) == K_IN
+            2 -> kindOf(it) == K_OUT
+            3 -> kindOf(it) == K_MOVE
+            4 -> kindOf(it) in setOf(K_ADJ, K_EDIT, K_COUNT, K_DEL)
+            else -> true
+        }
+    }
     val shown = if (q.isEmpty()) ordered else ordered.filter {
         it.code.contains(q, ignoreCase = true) ||
                 it.name.contains(q, ignoreCase = true) ||
-                it.serials.contains(q, ignoreCase = true)
+                it.serials.contains(q, ignoreCase = true) ||
+                it.person.contains(q, ignoreCase = true) ||
+                it.deliveredTo.contains(q, ignoreCase = true) ||
+                it.warehouse.contains(q, ignoreCase = true) ||
+                it.note.contains(q, ignoreCase = true)
     }
 
     LazyColumn(
@@ -89,32 +102,18 @@ internal fun MovementsTab(
         item {
             OutlinedTextField(
                 value = query, onValueChange = { query = it },
-                label = { Text("Buscar por código, nombre o serie") },
+                label = { Text("Buscar por código, nombre, serie, persona o bodega") },
                 singleLine = true, modifier = Modifier.fillMaxWidth()
             )
         }
         item { ChipRow("Período", PERIODS, period) { period = it } }
+        item { ChipRow("Tipo", listOf("Todos", "Ingresos", "Retiros", "Traslados", "Cambios"), kindF) { kindF = it } }
         if (movements.isEmpty()) {
             item { Text("Aún no hay movimientos. Agrega o retira stock en la pestaña Inventario.") }
         } else if (shown.isEmpty()) {
             item { Text("Sin resultados.") }
         }
-        items(shown) { m ->
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(formatTime(m.time), style = MaterialTheme.typography.bodySmall)
-                    Text(m.name, style = MaterialTheme.typography.titleSmall)
-                    Text("Código: ${m.code}")
-                    if (m.serials.isNotBlank()) Text("Serie(s): ${m.serials}")
-                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        Text("Ingresada: ${m.entered}")
-                        Text("Rebajada: ${m.withdrawn}")
-                    }
-                    Text("Stock total: ${m.stockAfter}", fontWeight = FontWeight.Bold)
-                    if (m.note.isNotBlank()) Text(m.note, style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        }
+        items(shown) { m -> MovementCard(m) }
     }
 }
 

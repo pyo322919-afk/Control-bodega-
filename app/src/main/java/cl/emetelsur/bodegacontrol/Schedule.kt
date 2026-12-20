@@ -179,6 +179,9 @@ internal object ReportMaker {
             type = "*/*"
             putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
             putExtra(Intent.EXTRA_SUBJECT, "Informe Bodega ${stamp("dd-MM-yyyy HH:mm")}")
+            // Contactos marcados "Recibe informe": las apps de correo los ponen como destinatarios.
+            reportRecipients(ctx).takeIf { it.isNotEmpty() }
+                ?.let { putExtra(Intent.EXTRA_EMAIL, it.toTypedArray()) }
             clipData = clip
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
@@ -247,6 +250,12 @@ internal fun ScheduleDialog(onDismiss: () -> Unit) {
                         )
                     }
                 }
+                val recipients = remember { reportRecipients(ctx).size }
+                Text(
+                    if (recipients > 0) "Destinatarios por correo: $recipients (contactos marcados \"Recibe informe\")."
+                    else "Sin destinatarios: marca contactos con \"Recibe informe\" en la pestaña Contactos para que el correo salga con ellos.",
+                    style = MaterialTheme.typography.bodySmall
+                )
                 if (enabled) {
                     Text(
                         if (next != null) "Próximo informe: ${formatTime(next)}"

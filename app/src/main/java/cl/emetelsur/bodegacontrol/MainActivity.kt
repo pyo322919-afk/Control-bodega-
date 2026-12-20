@@ -893,13 +893,14 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     var showChangePass by remember { mutableStateOf(false) }
     var showSchedule by remember { mutableStateOf(false) }
 
-    // Pestañas: 0 Inventario, 1 Ingresos y rebajas, 2 Quiebre de stock, 3 Escáner, 4 Conteo físico.
+    // Pestañas: 0 Inventario, 1 Ingresos y rebajas, 2 Quiebre de stock, 3 Escáner, 4 Conteo físico, 5 Contactos.
     var tab by rememberSaveable { mutableStateOf(0) }
     var movements by remember { mutableStateOf(loadMovements(prefs)) }
     var scans by remember { mutableStateOf(loadScans(prefs)) }
     var minTarget by remember { mutableStateOf<MaterialItem?>(null) }
     var breakAlert by remember { mutableStateOf<MaterialItem?>(null) }
     var counts by remember { mutableStateOf(loadCounts(prefs)) }
+    var contacts by remember { mutableStateOf(loadContacts(prefs)) }
     var pendingRestore by remember { mutableStateOf<Uri?>(null) }
 
     // Si la compañía seleccionada ya no existe (eliminada o renombrada), vuelve a la primera.
@@ -960,6 +961,11 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     fun persistMovements(list: List<Movement>) {
         movements = list
         saveMovements(prefs, list)
+    }
+
+    fun persistContacts(list: List<Contact>) {
+        contacts = list
+        saveContacts(prefs, list)
     }
 
     fun persistScans(list: List<ScanRecord>) {
@@ -1062,6 +1068,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                 persist(stock.map { if (it.company == orig.name) it.copy(company = n) else it })
                 persistMovements(movements.map { if (it.company == orig.name) it.copy(company = n) else it })
                 persistScans(scans.map { if (it.company == orig.name) it.copy(company = n) else it })
+                persistContacts(contacts.map { if (it.company == orig.name) it.copy(company = n) else it })
                 if (company == orig.name) company = n
             }
             val oldLogo = orig.logo
@@ -1082,6 +1089,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                 persistCompanies(rest)
                 persistMovements(movements.filter { it.company != orig.name })
                 persistScans(scans.filter { it.company != orig.name })
+                persistContacts(contacts.filter { it.company != orig.name })
                 if (company == orig.name) company = rest.first().name
                 val l = d.logo
                 if (l != null && l != orig.logo) deleteLogo(ctx, l)
@@ -1157,6 +1165,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
             movements = loadMovements(prefs)
             scans = loadScans(prefs)
             counts = loadCounts(prefs)
+            contacts = loadContacts(prefs)
             company = companies.first().name
             Toast.makeText(ctx, "Respaldo restaurado.", Toast.LENGTH_LONG).show()
         } else {
@@ -1252,6 +1261,12 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
         val f = File(exportDir(ctx), "movimientos_${cName}_${stamp("yyyyMMdd_HHmm")}.csv")
         f.writeText("\uFEFF" + buildMovementsCsv(companyMovements.sortedBy { it.time }), Charsets.UTF_8)
         shareFile(ctx, f, "text/csv", "Ingresos y rebajas $cName", "Exportar movimientos")
+    }
+
+    fun exportContacts() {
+        val f = File(exportDir(ctx), "contactos_${cName}_${stamp("yyyyMMdd_HHmm")}.csv")
+        f.writeText("\uFEFF" + buildContactsCsv(contacts.filter { it.company == cName }), Charsets.UTF_8)
+        shareFile(ctx, f, "text/csv", "Contactos $cName", "Exportar contactos")
     }
 
     fun exportScans() {
@@ -1384,6 +1399,10 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                 selected = tab == 4, onClick = { tab = 4 },
                 icon = { Text("📋") }, label = { Text("Conteo", maxLines = 1) }
             )
+            NavigationBarItem(
+                selected = tab == 5, onClick = { tab = 5 },
+                icon = { Text("👤") }, label = { Text("Contactos", maxLines = 1) }
+            )
         }
     }) { pad ->
         if (tab != 0) {
@@ -1425,6 +1444,19 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                         onApply = { applyPhysical() },
                         onClear = { persistCounts(counts.filterKeys { !it.startsWith("$cName|") }) },
                         onExport = { exportPhysical() },
+                        modifier = Modifier.weight(1f)
+                    )
+                    5 -> ContactsTab(
+                        company = cName,
+                        contacts = contacts.filter { it.company == cName },
+                        onSave = { c ->
+                            persistContacts(
+                                if (contacts.any { it.id == c.id }) contacts.map { if (it.id == c.id) c else it }
+                                else contacts + c
+                            )
+                        },
+                        onDelete = { c -> persistContacts(contacts.filter { it.id != c.id }) },
+                        onExport = { exportContacts() },
                         modifier = Modifier.weight(1f)
                     )
                     else -> ScannerTab(

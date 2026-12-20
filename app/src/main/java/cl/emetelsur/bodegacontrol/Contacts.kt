@@ -136,6 +136,7 @@ internal fun ContactsTab(
     onSave: (Contact) -> Unit,
     onDelete: (Contact) -> Unit,
     onExport: () -> Unit,
+    canEdit: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val ctx = LocalContext.current
@@ -163,7 +164,7 @@ internal fun ContactsTab(
         }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                Button(
+                if (canEdit) Button(
                     onClick = { editing = Contact(System.currentTimeMillis(), company, "") },
                     modifier = Modifier.weight(1f)
                 ) { Text("Agregar contacto") }
@@ -208,7 +209,7 @@ internal fun ContactsTab(
                         if (c.email.isNotBlank()) TextButton(onClick = { mail(ctx, c.email) }) { Text("Correo") }
                         if (c.address.isNotBlank()) TextButton(onClick = { openMap(ctx, c.address) }) { Text("Mapa") }
                     }
-                    Row {
+                    if (canEdit) Row {
                         TextButton(onClick = { editing = c }) { Text("Editar") }
                         TextButton(onClick = { deleting = c }) { Text("Eliminar") }
                     }

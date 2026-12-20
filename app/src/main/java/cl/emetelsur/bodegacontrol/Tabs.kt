@@ -123,6 +123,7 @@ internal fun MovementsTab(
 internal fun BreakTab(
     items: List<MaterialItem>,
     onSetMin: (MaterialItem) -> Unit,
+    canEdit: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val broken = items.filter { it.needsAlert }.sortedBy { it.qty - it.minQty }
@@ -170,7 +171,7 @@ internal fun BreakTab(
                                 if (m.minQty > 0) "Mínimo: ${m.minQty}  ·  Faltan: ${(m.minQty - m.qty).coerceAtLeast(0)}"
                                 else "Sin mínimo definido"
                     )
-                    TextButton(onClick = { onSetMin(m) }) {
+                    if (canEdit) TextButton(onClick = { onSetMin(m) }) {
                         Text(if (m.minQty > 0) "Cambiar mínimo" else "Fijar mínimo")
                     }
                 }
@@ -193,7 +194,7 @@ internal fun BreakTab(
                             Text(m.name, style = MaterialTheme.typography.titleSmall)
                             Text("Código: ${m.code}  ·  Stock: ${m.qty}")
                         }
-                        TextButton(onClick = { onSetMin(m) }) { Text("Fijar mínimo") }
+                        if (canEdit) TextButton(onClick = { onSetMin(m) }) { Text("Fijar mínimo") }
                     }
                 }
             }

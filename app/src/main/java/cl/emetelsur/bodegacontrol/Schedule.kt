@@ -194,7 +194,7 @@ private val DAY_CHIPS = listOf(
 )
 
 @Composable
-internal fun ScheduleDialog(onDismiss: () -> Unit) {
+internal fun ScheduleDialog(onSaved: (String) -> Unit = {}, onDismiss: () -> Unit) {
     val ctx = LocalContext.current
     val saved = remember { ReportSchedule.load(ctx) }
     var enabled by remember { mutableStateOf(saved.enabled) }
@@ -296,6 +296,10 @@ internal fun ScheduleDialog(onDismiss: () -> Unit) {
                     else -> {
                         ReportSchedule.save(ctx, ReportConfig(enabled, h!!, m!!, days))
                         ReportSchedule.schedule(ctx)
+                        onSaved(
+                            if (enabled) "Programó el informe a las ${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}"
+                            else "Desactivó el informe programado"
+                        )
                         onDismiss()
                     }
                 }

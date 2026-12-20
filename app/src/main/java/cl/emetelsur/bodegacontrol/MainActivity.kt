@@ -136,6 +136,12 @@ data class MaterialItem(
     val needsAlert: Boolean get() = qty == 0 || isLow
 }
 
+/** Pestañas que se abren desde "Más" (mantienen resaltado ese botón). */
+internal val MORE_TABS = setOf(2, 4, 5, 8, 9, 10, 11, 12)
+
+/** Pestañas que no dependen de la compañía elegida (no muestran la fila de compañías). */
+internal val NO_COMPANY_TABS = setOf(6, 7, 11, 12)
+
 /** [logo] es el nombre del archivo guardado en filesDir (null = sin logo). */
 data class Company(val name: String, val logo: String? = null, val color: Int = 0)
 
@@ -647,11 +653,25 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 // La sesión dura mientras la app esté abierta; al cerrar sesión vuelve al login.
-                var loggedIn by rememberSaveable { mutableStateOf(false) }
-                if (loggedIn) {
-                    BodegaScreen(prefs, auth, onLogout = { loggedIn = false })
+                var session by rememberSaveable { mutableStateOf<String?>(null) }
+                val rec = session?.let { AdminAuth.find(auth, it) }?.takeIf { it.active }
+                if (rec != null) {
+                    BodegaScreen(
+                        prefs, auth, rec.name, rec.role,
+                        onLogout = {
+                            ActivityLog.add(prefs, rec.name, "Cerró sesión")
+                            session = null
+                        }
+                    )
                 } else {
-                    LoginScreen(auth, onSuccess = { loggedIn = true })
+                    LoginScreen(
+                        auth,
+                        onSuccess = {
+                            ActivityLog.add(prefs, it.name, "Inició sesión (${it.role.label})")
+                            session = it.name
+                        },
+                        onFailed = { ActivityLog.add(prefs, "—", "Intento de acceso fallido con el usuario \"$it\"") }
+                    )
                 }
             }
         }
@@ -888,7 +908,9 @@ private fun EditItemDialog(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLogout: () -> Unit) {
+private fun BodegaScreen(
+    prefs: SharedPreferences, auth: SharedPreferences, user: String, role: Role, onLogout: () -> Unit
+) {
     val ctx = LocalContext.current
 
     var stock by remember { mutableStateOf(loadItems(prefs)) }
@@ -922,8 +944,8 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     var showChangePass by remember { mutableStateOf(false) }
     var showSchedule by remember { mutableStateOf(false) }
 
-    // Pestañas: 0 Inventario, 1 Ingresos y rebajas, 2 Quiebre de stock, 3 Escáner, 4 Conteo físico, 5 Contactos.
-    var tab by rememberSaveable { mutableStateOf(0) }
+    // Pestañas: 0 Inventario, 1 Movimientos, 2 Quiebre, 3 Escáner, 4 Conteo, 5 Contactos, 6 Panel, 7 Más.
+    var tab by rememberSaveable { mutableStateOf(6) }
     var movements by remember { mutableStateOf(loadMovements(prefs)) }
     var scans by remember { mutableStateOf(loadScans(prefs)) }
     var minTarget by remember { mutableStateOf<MaterialItem?>(null) }
@@ -973,6 +995,15 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
         if (whActive.isNotEmpty()) "bodega $whActive" else null
     ).joinToString(", ")
     val lowCount = current.count { it.needsAlert }
+    fun act(text: String) = ActivityLog.add(prefs, user, text)
+    var activityTick by remember { mutableStateOf(0) }
+    val moreEntries = listOfNotNull(
+        MoreEntry(2, "⚠️", "Quiebre de stock", "Materiales bajo el mínimo o sin stock", lowCount),
+        if (role.canCount) MoreEntry(4, "📋", "Conteo físico", "Compara lo contado con el sistema y ajusta") else null,
+        MoreEntry(5, "👤", "Contactos", "Teléfonos, correos y direcciones"),
+        if (role.canActivity) MoreEntry(12, "🧾", "Registro de actividades", "Quién hizo qué y cuándo") else null,
+        if (role.canUsers) MoreEntry(11, "🔐", "Usuarios y permisos", "Administrador, supervisor y bodeguero") else null
+    )
     val companyMovements = movements.filter { it.company == cName }
     val companyScans = scans.filter { it.company == cName }
 
@@ -1016,7 +1047,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
             movements + Movement(
                 item.company, System.currentTimeMillis(), item.code, item.name,
                 serials, entered, withdrawn, item.qty, note,
-                kind, person, deliveredTo, item.warehouse, AdminAuth.userName(auth)
+                kind, person, deliveredTo, item.warehouse, user
             )
         )
     }
@@ -1110,6 +1141,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
         val saved = Company(n, d.logo, d.color)
         if (orig == null) {
             persistCompanies(companies + saved)
+            act("Creó la compañía $n")
             company = n
         } else {
             persistCompanies(companies.map { if (it == orig) saved else it })
@@ -1136,6 +1168,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                 orig.logo?.let { deleteLogo(ctx, it) }
                 val rest = companies - orig
                 persistCompanies(rest)
+                act("Eliminó la compañía ${orig.name}")
                 persistMovements(movements.filter { it.company != orig.name })
                 persistScans(scans.filter { it.company != orig.name })
                 persistContacts(contacts.filter { it.company != orig.name })
@@ -1197,6 +1230,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
             val ok = runCatching {
                 ctx.contentResolver.openOutputStream(uri)?.use { it.write(buildBackup(ctx, prefs).toByteArray(Charsets.UTF_8)) }
             }.isSuccess
+            if (ok) act("Guardó un respaldo")
             Toast.makeText(ctx, if (ok) "Respaldo guardado." else "No se pudo guardar el respaldo.", Toast.LENGTH_LONG).show()
         }
     }
@@ -1216,6 +1250,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
             counts = loadCounts(prefs)
             contacts = loadContacts(prefs)
             company = companies.first().name
+            act("Restauró un respaldo")
             Toast.makeText(ctx, "Respaldo restaurado.", Toast.LENGTH_LONG).show()
         } else {
             Toast.makeText(ctx, "El archivo no es un respaldo de Bodega Control.", Toast.LENGTH_LONG).show()
@@ -1296,6 +1331,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
         val f = File(exportDir(ctx), "inventario_${cName}_${stamp("yyyyMMdd_HHmm")}.csv")
         // BOM UTF-8 para que Excel muestre bien tildes y ñ.
         f.writeText("\uFEFF" + buildCsv(shown), Charsets.UTF_8)
+        act("Exportó el inventario de $cName (CSV)")
         shareFile(ctx, f, "text/csv", "Inventario $cName", "Exportar / enviar inventario")
     }
 
@@ -1334,8 +1370,8 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     // Cada compañía se ve con su propio color y su propio menú.
     MaterialTheme(colorScheme = companyScheme(MaterialTheme.colorScheme, currentCompany.color)) {
 
-    if (showChangePass) ChangePasswordDialog(auth) { showChangePass = false }
-    if (showSchedule) ScheduleDialog { showSchedule = false }
+    if (showChangePass) ChangePasswordDialog(auth, user) { showChangePass = false; ActivityLog.add(prefs, user, "Cambió su clave") }
+    if (showSchedule) ScheduleDialog(onSaved = { act(it) }) { showSchedule = false }
 
     Scaffold(topBar = {
         TopAppBar(
@@ -1360,17 +1396,17 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                         text = { Text("Menú $cName", fontWeight = FontWeight.Bold) },
                         onClick = {}
                     )
-                    DropdownMenuItem(
+                    if (role.canReports) DropdownMenuItem(
                         enabled = shown.isNotEmpty(),
                         text = { Text("Imprimir inventario") },
                         onClick = { showMenu = false; printInventory() }
                     )
-                    DropdownMenuItem(
+                    if (role.canReports) DropdownMenuItem(
                         enabled = shown.isNotEmpty(),
                         text = { Text("Compartir informe PDF") },
                         onClick = { showMenu = false; sharePdf() }
                     )
-                    DropdownMenuItem(
+                    if (role.canReports) DropdownMenuItem(
                         enabled = shown.isNotEmpty(),
                         text = { Text("Exportar CSV") },
                         onClick = { showMenu = false; exportCsv() }
@@ -1386,12 +1422,12 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                         text = { Text("Compartir etiquetas QR (PDF)") },
                         onClick = { showMenu = false; shareLabels(shown, "etiquetas_$cName") }
                     )
-                    DropdownMenuItem(
+                    if (role.canSchedule) DropdownMenuItem(
                         text = { Text("Envío programado del informe") },
                         onClick = { showMenu = false; showSchedule = true }
                     )
                     HorizontalDivider()
-                    DropdownMenuItem(
+                    if (role.canCompanies) DropdownMenuItem(
                         text = { Text("Editar $cName (logo y color)") },
                         onClick = {
                             showMenu = false
@@ -1399,16 +1435,16 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                             draft = CompanyDraft(currentCompany, currentCompany.name, currentCompany.logo, currentCompany.color)
                         }
                     )
-                    DropdownMenuItem(
+                    if (role.canCompanies) DropdownMenuItem(
                         text = { Text("Gestionar compañías") },
                         onClick = { showMenu = false; showCompanies = true }
                     )
                     HorizontalDivider()
-                    DropdownMenuItem(
+                    if (role.canBackup) DropdownMenuItem(
                         text = { Text("Guardar respaldo (archivo o nube)") },
                         onClick = { showMenu = false; saveBackup.launch("respaldo_bodega_${stamp("yyyyMMdd_HHmm")}.json") }
                     )
-                    DropdownMenuItem(
+                    if (role.canRestore) DropdownMenuItem(
                         text = { Text("Restaurar respaldo") },
                         onClick = { showMenu = false; openBackup.launch(arrayOf("*/*")) }
                     )
@@ -1427,37 +1463,33 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     }, bottomBar = {
         NavigationBar {
             NavigationBarItem(
+                selected = tab == 6, onClick = { tab = 6 },
+                icon = { Text("📊") }, label = { Text("Panel", maxLines = 1) }
+            )
+            NavigationBarItem(
                 selected = tab == 0, onClick = { tab = 0 },
                 icon = { Text("📦") }, label = { Text("Inventario", maxLines = 1) }
             )
             NavigationBarItem(
                 selected = tab == 1, onClick = { tab = 1 },
-                icon = { Text("🔁") }, label = { Text("Ingresos", maxLines = 1) }
-            )
-            NavigationBarItem(
-                selected = tab == 2, onClick = { tab = 2 },
-                icon = {
-                    BadgedBox(badge = { if (lowCount > 0) Badge { Text(lowCount.toString()) } }) { Text("⚠️") }
-                },
-                label = { Text("Quiebre", maxLines = 1) }
+                icon = { Text("🔁") }, label = { Text("Movimientos", maxLines = 1) }
             )
             NavigationBarItem(
                 selected = tab == 3, onClick = { tab = 3 },
                 icon = { Text("📷") }, label = { Text("Escáner", maxLines = 1) }
             )
             NavigationBarItem(
-                selected = tab == 4, onClick = { tab = 4 },
-                icon = { Text("📋") }, label = { Text("Conteo", maxLines = 1) }
-            )
-            NavigationBarItem(
-                selected = tab == 5, onClick = { tab = 5 },
-                icon = { Text("👤") }, label = { Text("Contactos", maxLines = 1) }
+                selected = tab in MORE_TABS || tab == 7, onClick = { tab = 7 },
+                icon = {
+                    BadgedBox(badge = { if (lowCount > 0) Badge { Text(lowCount.toString()) } }) { Text("☰") }
+                },
+                label = { Text("Más", maxLines = 1) }
             )
         }
     }) { pad ->
         if (tab != 0) {
             Column(Modifier.padding(pad).imePadding().fillMaxSize()) {
-                LazyRow(
+                if (tab !in NO_COMPANY_TABS) LazyRow(
                     modifier = Modifier.padding(top = 8.dp),
                     contentPadding = PaddingValues(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1477,6 +1509,37 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                     }
                 }
                 when (tab) {
+                    6 -> DashboardTab(
+                        companies = companies,
+                        stock = stock,
+                        movements = movements,
+                        onOpenCompany = { company = it; tab = 0 },
+                        onOpenBreaks = { tab = 2 },
+                        modifier = Modifier.weight(1f)
+                    )
+                    11 -> { if (role.canUsers) UsersTab(
+                        auth = auth, currentUser = user, onLog = { act(it) }, modifier = Modifier.weight(1f)
+                    ) }
+                    12 -> { if (role.canActivity) {
+                        val rows = remember(movements, activityTick, tab) {
+                            (ActivityLog.load(prefs) + movements.filter { it.user.isNotBlank() }
+                                .map { ActivityEntry(it.time, it.user, movementActivity(it)) })
+                        }
+                        ActivityTab(
+                            rows = rows,
+                            onExport = { list ->
+                                val f = File(exportDir(ctx), "actividad_${stamp("yyyyMMdd_HHmm")}.csv")
+                                f.writeText("\uFEFF" + buildActivityCsv(list), Charsets.UTF_8)
+                                shareFile(ctx, f, "text/csv", "Registro de actividades", "Exportar actividades")
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    } }
+                    7 -> MoreTab(
+                        entries = moreEntries,
+                        onOpen = { tab = it },
+                        modifier = Modifier.weight(1f)
+                    )
                     1 -> MovementsTab(
                         movements = companyMovements,
                         onExport = { exportMovements() },
@@ -1485,9 +1548,10 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                     2 -> BreakTab(
                         items = current,
                         onSetMin = { minTarget = it },
+                        canEdit = role.canEdit,
                         modifier = Modifier.weight(1f)
                     )
-                    4 -> PhysicalTab(
+                    4 -> { if (role.canCount) PhysicalTab(
                         materials = current,
                         counts = counts,
                         onCount = { m, v -> persistCounts(counts + (physicalKey(m) to v)) },
@@ -1495,9 +1559,10 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                         onClear = { persistCounts(counts.filterKeys { !it.startsWith("$cName|") }) },
                         onExport = { exportPhysical() },
                         modifier = Modifier.weight(1f)
-                    )
+                    ) }
                     5 -> ContactsTab(
                         company = cName,
+                        canEdit = role.canContacts,
                         contacts = contacts.filter { it.company == cName },
                         onSave = { c ->
                             persistContacts(
@@ -1537,7 +1602,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                 ) {
                     Column(Modifier.padding(12.dp)) {
                         Text("Bienvenido(a) Bodega Chillán", style = MaterialTheme.typography.titleMedium)
-                        Text("Sesión: ${AdminAuth.userName(auth)}", style = MaterialTheme.typography.bodySmall)
+                        Text("Sesión: $user · ${role.label}", style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
@@ -1548,7 +1613,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("Selecciona compañía", style = MaterialTheme.typography.titleMedium)
-                    TextButton(onClick = { showCompanies = true }) { Text("Gestionar") }
+                    if (role.canCompanies) TextButton(onClick = { showCompanies = true }) { Text("Gestionar") }
                 }
             }
             item {
@@ -1654,14 +1719,14 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                     Text("Agregar al inventario")
                 }
             }
-            item {
+            if (role.canReports) item {
                 Button(
                     enabled = shown.isNotEmpty(),
                     onClick = { printInventory() },
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("Imprimir inventario de $cName") }
             }
-            item {
+            if (role.canReports) item {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         enabled = shown.isNotEmpty(),
@@ -1753,12 +1818,12 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                         if (m.serials.isNotBlank()) Text("Series: ${m.serials}")
                         Row {
                             TextButton(enabled = m.qty > 0, onClick = { toWithdraw = m }) { Text("Retirar") }
-                            TextButton(onClick = { toTransfer = m }) { Text("Trasladar") }
+                            if (role.canTransfer) TextButton(onClick = { toTransfer = m }) { Text("Trasladar") }
                             TextButton(onClick = { historyOf = m }) { Text("Historial") }
                         }
                         Row {
-                            TextButton(onClick = { toEdit = m }) { Text("Editar") }
-                            TextButton(onClick = { toDelete = m }) { Text("Eliminar") }
+                            if (role.canEdit) TextButton(onClick = { toEdit = m }) { Text("Editar") }
+                            if (role.canDelete) TextButton(onClick = { toDelete = m }) { Text("Eliminar") }
                             TextButton(onClick = {
                                 shareLabels(listOf(m), "etiqueta_" + m.code.replace(Regex("[^A-Za-z0-9_-]"), "_"))
                             }) { Text("QR") }

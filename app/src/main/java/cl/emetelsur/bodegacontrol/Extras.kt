@@ -12,11 +12,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -28,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Calendar
 
 // ================================================================ Foto del producto
 
@@ -224,6 +228,42 @@ internal fun PhysicalTab(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+// ================================================================ Filtros y fechas
+
+internal val PERIODS = listOf("Todo", "Hoy", "7 días", "30 días")
+internal val STATUS_OPTIONS = listOf("Todos", "Con stock", "Stock bajo", "Sin stock")
+internal val SORT_OPTIONS = listOf("Orden de ingreso", "Más recientes", "Nombre A–Z")
+
+/** Inicio (ms) del período elegido: 0 = sin límite; "Hoy" parte a las 00:00 de hoy. */
+internal fun periodStart(period: Int): Long {
+    if (period == 0) return 0L
+    val c = Calendar.getInstance()
+    c.set(Calendar.HOUR_OF_DAY, 0)
+    c.set(Calendar.MINUTE, 0)
+    c.set(Calendar.SECOND, 0)
+    c.set(Calendar.MILLISECOND, 0)
+    when (period) {
+        2 -> c.add(Calendar.DAY_OF_YEAR, -6)
+        3 -> c.add(Calendar.DAY_OF_YEAR, -29)
+    }
+    return c.timeInMillis
+}
+
+internal fun formatTimeOrBlank(ms: Long): String = if (ms > 0L) formatTime(ms) else ""
+
+/** Fila de filtros (una opción activa a la vez) con su título. */
+@Composable
+internal fun ChipRow(label: String, options: List<String>, selected: Int, onSelect: (Int) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(label, style = MaterialTheme.typography.bodySmall)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            itemsIndexed(options) { i, o ->
+                FilterChip(selected = i == selected, onClick = { onSelect(i) }, label = { Text(o) })
             }
         }
     }

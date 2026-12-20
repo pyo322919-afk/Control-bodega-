@@ -2,6 +2,7 @@ package cl.emetelsur.bodegacontrol
 
 import android.content.ClipData
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Bitmap
@@ -96,9 +97,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
-import com.google.mlkit.vision.barcode.common.Barcode
-import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
-import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -118,8 +118,15 @@ data class MaterialItem(
     val serials: String = "",
     val minQty: Int = 0,
     val location: String = "",
-    val photo: String? = null
+    val photo: String? = null,
+    /** Fecha y hora (ms) en que el material entró al inventario; 0 = no se registró. */
+    val addedAt: Long = 0L,
+    /** Fecha y hora (ms) de la última modificación; 0 = no se registró. */
+    val updatedAt: Long = 0L
 ) {
+    /** Último movimiento del material (modificación o, si no hay, ingreso). */
+    val activity: Long get() = maxOf(updatedAt, addedAt)
+
     /** Stock mínimo configurado y cantidad igual o menor a ese mínimo. */
     val isLow: Boolean get() = minQty > 0 && qty <= minQty
 
@@ -192,7 +199,9 @@ private fun loadItems(prefs: SharedPreferences): List<MaterialItem> {
                 o.optString("serials", ""),
                 o.optInt("min", 0),
                 o.optString("loc", ""),
-                o.optString("photo", "").takeIf { it.isNotEmpty() }
+                o.optString("photo", "").takeIf { it.isNotEmpty() },
+                o.optLong("added", 0L),
+                o.optLong("updated", 0L)
             )
         }.getOrNull()
     }
@@ -211,6 +220,8 @@ private fun saveItems(prefs: SharedPreferences, list: List<MaterialItem>) {
                 .put("min", m.minQty)
                 .put("loc", m.location)
                 .put("photo", m.photo ?: "")
+                .put("added", m.addedAt)
+                .put("updated", m.updatedAt)
         )
     }
     prefs.edit().putString("items", array.toString()).apply()
@@ -371,17 +382,18 @@ internal fun parseQr(raw: String): QrData {
 }
 
 internal fun scanQr(ctx: Context, onResult: (String) -> Unit, onError: (String) -> Unit) {
-    val options = GmsBarcodeScannerOptions.Builder()
-        .setBarcodeFormats(Barcode.FORMAT_ALL_FORMATS)
-        .build()
-    GmsBarcodeScanning.getClient(ctx, options).startScan()
-        .addOnSuccessListener { b -> b.rawValue?.let(onResult) ?: onError("No se pudo leer el código.") }
-        .addOnFailureListener { e ->
-            // Cancelar el escaneo no es un error que mostrar.
-            if (e.message?.contains("cancel", ignoreCase = true) != true) {
-                onError("No se pudo abrir el escáner. Verifica que Google Play Services esté actualizado.")
-            }
+    val activity = generateSequence(ctx) { (it as? ContextWrapper)?.baseContext }
+        .filterIsInstance<MainActivity>().firstOrNull()
+    if (activity == null) {
+        onError("No se pudo abrir el escáner.")
+        return
+    }
+    activity.launchScan { raw ->
+        // raw == null: el usuario cerró el escáner; no es un error que mostrar.
+        if (raw != null) {
+            if (raw.isBlank()) onError("No se pudo leer el código.") else onResult(raw)
         }
+    }
 }
 
 // ---------------------------------------------------------------- catálogo de nombres
@@ -486,15 +498,16 @@ internal fun csvEscape(s: String): String {
 }
 
 private fun buildCsv(list: List<MaterialItem>): String = buildString {
-    append("Compañía;Código;Material;Cantidad;Mínimo;Ubicación;Números de serie\n")
+    append("Compañía;Código;Material;Cantidad;Mínimo;Ubicación;Números de serie;Fecha de ingreso;Última modificación\n")
     list.forEach {
-        append(listOf(it.company, it.code, it.name, it.qty.toString(), it.minQty.toString(), it.location, it.serials)
+        append(listOf(it.company, it.code, it.name, it.qty.toString(), it.minQty.toString(), it.location, it.serials,
+            formatTimeOrBlank(it.addedAt), formatTimeOrBlank(it.updatedAt))
             .joinToString(";") { f -> csvEscape(f) })
         append("\n")
     }
 }
 
-private fun reportLines(company: String, list: List<MaterialItem>): List<String> {
+private fun reportLines(company: String, list: List<MaterialItem>, filterNote: String = ""): List<String> {
     val low = list.count { it.isLow }
     val lines = mutableListOf(
         "Compañía: $company",
@@ -502,6 +515,7 @@ private fun reportLines(company: String, list: List<MaterialItem>): List<String>
         "Total: ${list.sumOf { it.qty }} unidades en ${list.size} materiales"
     )
     if (low > 0) lines += "Materiales con stock bajo: $low"
+    if (filterNote.isNotBlank()) lines += "Filtro aplicado: $filterNote"
     lines += ""
     list.forEach {
         var l = "${it.code}  -  ${it.name}  -  x${it.qty}"
@@ -509,6 +523,10 @@ private fun reportLines(company: String, list: List<MaterialItem>): List<String>
         if (it.isLow) l += "  [STOCK BAJO]"
         lines += l
         if (it.location.isNotBlank()) lines += "      Ubicación: ${it.location}"
+        if (it.addedAt > 0L || it.updatedAt > 0L) {
+            lines += "      Ingreso: ${formatTimeOrBlank(it.addedAt).ifBlank { "-" }}  ·  " +
+                    "Modificado: ${formatTimeOrBlank(it.updatedAt).ifBlank { "-" }}"
+        }
         if (it.serials.isNotBlank()) lines += "      Series: ${it.serials}"
     }
     return lines
@@ -595,6 +613,26 @@ internal fun shareFile(ctx: Context, file: File, mime: String, subject: String, 
 // ---------------------------------------------------------------- UI
 
 class MainActivity : ComponentActivity() {
+    private var scanCallback: ((String?) -> Unit)? = null
+
+    // Lector propio con la cámara del teléfono (ZXing): funciona sin internet ni Google Play Services.
+    private val scanLauncher = registerForActivityResult(ScanContract()) { result ->
+        val cb = scanCallback
+        scanCallback = null
+        cb?.invoke(result?.contents)
+    }
+
+    internal fun launchScan(callback: (String?) -> Unit) {
+        scanCallback = callback
+        scanLauncher.launch(
+            ScanOptions()
+                .setCaptureActivity(PortraitCaptureActivity::class.java)
+                .setPrompt("Apunta al código de barras o QR")
+                .setBeepEnabled(true)
+                .setOrientationLocked(false)
+        )
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences("stock", MODE_PRIVATE)
@@ -836,6 +874,9 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     var minQ by rememberSaveable { mutableStateOf("") }
     var serial by rememberSaveable { mutableStateOf("") }
     var loc by rememberSaveable { mutableStateOf("") }
+    var statusF by rememberSaveable { mutableStateOf(0) }
+    var periodF by rememberSaveable { mutableStateOf(0) }
+    var sortF by rememberSaveable { mutableStateOf(0) }
     var query by rememberSaveable { mutableStateOf("") }
     var error by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -867,19 +908,50 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     val cName = currentCompany.name
     val current = stock.filter { it.company == cName }
     val q = query.trim()
-    val shown = if (q.isEmpty()) current else current.filter {
-        it.code.contains(q, ignoreCase = true) ||
+    val since = periodStart(periodF)
+    val filtered = current.filter {
+        (q.isEmpty() ||
+                it.code.contains(q, ignoreCase = true) ||
                 it.name.contains(q, ignoreCase = true) ||
                 it.serials.contains(q, ignoreCase = true) ||
-                it.location.contains(q, ignoreCase = true)
+                it.location.contains(q, ignoreCase = true)) &&
+                when (statusF) {
+                    1 -> it.qty > 0 && !it.isLow
+                    2 -> it.qty > 0 && it.isLow
+                    3 -> it.qty == 0
+                    else -> true
+                } &&
+                (since == 0L || it.activity >= since)
     }
+    val shown = when (sortF) {
+        1 -> filtered.sortedByDescending { it.activity }
+        2 -> filtered.sortedBy { it.name.lowercase() }
+        else -> filtered
+    }
+    val filtersOn = q.isNotEmpty() || statusF != 0 || periodF != 0
+    val filterNote = listOfNotNull(
+        if (q.isNotEmpty()) "búsqueda \"$q\"" else null,
+        if (statusF != 0) STATUS_OPTIONS[statusF].lowercase() else null,
+        if (periodF != 0) "actividad ${PERIODS[periodF].lowercase()}" else null
+    ).joinToString(", ")
     val lowCount = current.count { it.needsAlert }
     val companyMovements = movements.filter { it.company == cName }
     val companyScans = scans.filter { it.company == cName }
 
     fun persist(list: List<MaterialItem>) {
-        stock = list
-        saveItems(prefs, list)
+        // Cada material nuevo recibe su fecha y hora de ingreso; cada cambio, su última modificación.
+        val now = System.currentTimeMillis()
+        val before = stock.toSet()
+        val beforeKeys = stock.map { it.company to it.code.lowercase() }.toSet()
+        val stamped = list.map { m ->
+            if (m in before) m
+            else m.copy(
+                addedAt = if (m.addedAt == 0L && (m.company to m.code.lowercase()) !in beforeKeys) now else m.addedAt,
+                updatedAt = now
+            )
+        }
+        stock = stamped
+        saveItems(prefs, stamped)
     }
 
     fun persistMovements(list: List<Movement>) {
@@ -1146,13 +1218,13 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     fun exportCsv() {
         val f = File(exportDir(ctx), "inventario_${cName}_${stamp("yyyyMMdd_HHmm")}.csv")
         // BOM UTF-8 para que Excel muestre bien tildes y ñ.
-        f.writeText("\uFEFF" + buildCsv(current), Charsets.UTF_8)
+        f.writeText("\uFEFF" + buildCsv(shown), Charsets.UTF_8)
         shareFile(ctx, f, "text/csv", "Inventario $cName", "Exportar / enviar inventario")
     }
 
     fun makePdf(dir: File): File {
         val f = File(dir, "inventario_${cName}_${stamp("yyyyMMdd_HHmm")}.pdf")
-        writePdf(f, "INVENTARIO $cName", reportLines(cName, current), loadLogo(ctx, currentCompany.logo))
+        writePdf(f, "INVENTARIO $cName", reportLines(cName, shown, filterNote), loadLogo(ctx, currentCompany.logo))
         return f
     }
 
@@ -1205,17 +1277,17 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                         onClick = {}
                     )
                     DropdownMenuItem(
-                        enabled = current.isNotEmpty(),
+                        enabled = shown.isNotEmpty(),
                         text = { Text("Imprimir inventario") },
                         onClick = { showMenu = false; printInventory() }
                     )
                     DropdownMenuItem(
-                        enabled = current.isNotEmpty(),
+                        enabled = shown.isNotEmpty(),
                         text = { Text("Compartir informe PDF") },
                         onClick = { showMenu = false; sharePdf() }
                     )
                     DropdownMenuItem(
-                        enabled = current.isNotEmpty(),
+                        enabled = shown.isNotEmpty(),
                         text = { Text("Exportar CSV") },
                         onClick = { showMenu = false; exportCsv() }
                     )
@@ -1453,7 +1525,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
             }
             item {
                 Button(
-                    enabled = current.isNotEmpty(),
+                    enabled = shown.isNotEmpty(),
                     onClick = { printInventory() },
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("Imprimir inventario de $cName") }
@@ -1461,12 +1533,12 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
-                        enabled = current.isNotEmpty(),
+                        enabled = shown.isNotEmpty(),
                         onClick = { exportCsv() },
                         modifier = Modifier.weight(1f)
                     ) { Text("Exportar CSV") }
                     OutlinedButton(
-                        enabled = current.isNotEmpty(),
+                        enabled = shown.isNotEmpty(),
                         onClick = { sharePdf() },
                         modifier = Modifier.weight(1f)
                     ) { Text("Informe PDF") }
@@ -1490,11 +1562,14 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
             item {
                 OutlinedTextField(
                     value = query, onValueChange = { query = it },
-                    label = { Text("Buscar por código, descripción o serie") },
+                    label = { Text("Buscar por código, descripción, serie o ubicación") },
                     singleLine = true, modifier = Modifier.fillMaxWidth()
                 )
             }
-            if (q.isNotEmpty()) {
+            item { ChipRow("Estado", STATUS_OPTIONS, statusF) { statusF = it } }
+            item { ChipRow("Actividad (ingreso o modificación)", PERIODS, periodF) { periodF = it } }
+            item { ChipRow("Ordenar por", SORT_OPTIONS, sortF) { sortF = it } }
+            if (filtersOn) {
                 item {
                     Text(
                         if (shown.isEmpty()) "Sin resultados." else "Mostrando ${shown.size} de ${current.size} materiales",
@@ -1515,6 +1590,10 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                         Text("${m.name}  ·  ${m.qty} unidades", style = MaterialTheme.typography.titleSmall)
                         Text("Código: ${m.code}")
                         if (m.location.isNotBlank()) Text("Ubicación: ${m.location}")
+                        if (m.addedAt > 0L) Text("Ingreso: ${formatTime(m.addedAt)}", style = MaterialTheme.typography.bodySmall)
+                        if (m.updatedAt > m.addedAt) {
+                            Text("Última modificación: ${formatTime(m.updatedAt)}", style = MaterialTheme.typography.bodySmall)
+                        }
                         if (m.minQty > 0) Text("Stock mínimo: ${m.minQty}")
                         val photoBmp = remember(m.photo) { loadLogo(ctx, m.photo) }
                         photoBmp?.let {

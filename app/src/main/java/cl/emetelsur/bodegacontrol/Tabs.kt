@@ -46,7 +46,9 @@ internal fun MovementsTab(
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     val q = query.trim()
-    val ordered = movements.sortedByDescending { it.time }
+    var period by rememberSaveable { mutableStateOf(0) }
+    val since = periodStart(period)
+    val ordered = movements.sortedByDescending { it.time }.filter { since == 0L || it.time >= since }
     val shown = if (q.isEmpty()) ordered else ordered.filter {
         it.code.contains(q, ignoreCase = true) ||
                 it.name.contains(q, ignoreCase = true) ||
@@ -91,6 +93,7 @@ internal fun MovementsTab(
                 singleLine = true, modifier = Modifier.fillMaxWidth()
             )
         }
+        item { ChipRow("Período", PERIODS, period) { period = it } }
         if (movements.isEmpty()) {
             item { Text("Aún no hay movimientos. Agrega o retira stock en la pestaña Inventario.") }
         } else if (shown.isEmpty()) {
@@ -249,7 +252,9 @@ internal fun ScannerTab(
     var error by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf<ScanRecord?>(null) }
     var deleting by remember { mutableStateOf<ScanRecord?>(null) }
-    val ordered = scans.sortedByDescending { it.time }
+    var period by rememberSaveable { mutableStateOf(0) }
+    val since = periodStart(period)
+    val ordered = scans.sortedByDescending { it.time }.filter { since == 0L || it.time >= since }
 
     fun startScan() {
         scanQr(ctx, onResult = { raw ->
@@ -318,6 +323,7 @@ internal fun ScannerTab(
                 TextButton(enabled = scans.isNotEmpty(), onClick = onExport) { Text("Exportar CSV") }
             }
         }
+        item { ChipRow("Período", PERIODS, period) { period = it } }
         if (scans.isEmpty()) {
             item { Text("Aún no hay lecturas. Cada código que escanees quedará guardado aquí con su nombre.") }
         }

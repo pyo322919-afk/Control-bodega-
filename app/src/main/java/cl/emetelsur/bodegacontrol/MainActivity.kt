@@ -884,7 +884,7 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
     var info by remember { mutableStateOf<String?>(null) }
     var showChangePass by remember { mutableStateOf(false) }
 
-    // Pestañas: 0 Inventario, 1 Ingresos y rebajas, 2 Quiebre de stock, 3 Escáner.
+    // Pestañas: 0 Inventario, 1 Ingresos y rebajas, 2 Quiebre de stock, 3 Escáner, 4 Panel e informes.
     var tab by rememberSaveable { mutableStateOf(0) }
     var movements by remember { mutableStateOf(loadMovements(prefs)) }
     var scans by remember { mutableStateOf(loadScans(prefs)) }
@@ -1026,6 +1026,37 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
         val f = File(exportDir(ctx), "comprobante_${m.receipt}.pdf")
         writePdf(f, "COMPROBANTE DE SALIDA ${m.receipt}", receiptLines(m), loadLogo(ctx, currentCompany.logo))
         shareFile(ctx, f, "application/pdf", "Comprobante ${m.receipt}", "Compartir comprobante")
+    }
+
+    /** Genera un informe (PDF o Excel) de la compañía actual o de todas, y lo ofrece para compartir. */
+    fun generateReport(allCompanies: Boolean, period: ReportPeriod, excel: Boolean) {
+        val (from, to) = periodRange(period)
+        val names = if (allCompanies) companies.map { it.name } else listOf(cName)
+        val scope = if (allCompanies) "Todas las compañías" else cName
+        val data = ReportData(
+            title = when (period) {
+                ReportPeriod.TODAY -> "Informe diario"
+                ReportPeriod.MONTH -> "Informe mensual"
+                ReportPeriod.LAST_MONTH -> "Informe mensual (mes anterior)"
+            },
+            scope = scope,
+            from = from,
+            to = to,
+            companies = names,
+            items = stock.filter { it.company in names },
+            moves = movements.filter { it.company in names && it.time in from..to }
+        )
+        val file = File(exportDir(ctx), "informe_${scope}_${stamp("yyyyMMdd_HHmm")}" + if (excel) ".xlsx" else ".pdf")
+        if (excel) {
+            file.writeBytes(buildXlsx(reportSheets(data)))
+            shareFile(ctx, file, XLSX_MIME, "${data.title} · $scope", "Compartir informe Excel")
+        } else {
+            writePdf(
+                file, data.title.uppercase(), reportPdfLines(data),
+                if (allCompanies) null else loadLogo(ctx, currentCompany.logo)
+            )
+            shareFile(ctx, file, "application/pdf", "${data.title} · $scope", "Compartir informe PDF")
+        }
     }
 
     /** Avisa si el material acaba de entrar en quiebre. */
@@ -1329,6 +1360,10 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                 selected = tab == 3, onClick = { tab = 3 },
                 icon = { Text("📷") }, label = { Text("Escáner", maxLines = 1) }
             )
+            NavigationBarItem(
+                selected = tab == 4, onClick = { tab = 4 },
+                icon = { Text("📊") }, label = { Text("Panel", maxLines = 1) }
+            )
         }
     }) { pad ->
         if (tab != 0) {
@@ -1364,6 +1399,14 @@ private fun BodegaScreen(prefs: SharedPreferences, auth: SharedPreferences, onLo
                     2 -> BreakTab(
                         items = current,
                         onSetMin = { minTarget = it },
+                        modifier = Modifier.weight(1f)
+                    )
+                    4 -> DashboardTab(
+                        companies = companies,
+                        stock = stock,
+                        movements = movements,
+                        currentCompany = cName,
+                        onReport = { all, period, excel -> generateReport(all, period, excel) },
                         modifier = Modifier.weight(1f)
                     )
                     else -> ScannerTab(
